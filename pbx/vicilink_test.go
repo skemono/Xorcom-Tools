@@ -1682,6 +1682,7 @@ func TestPortalWhitelists(t *testing.T) {
 	if err := cp.setIntrusion(ctx, "10.0.0.1", true); err != nil {
 		t.Fatal(err)
 	}
+	wantFields(t, (*calls)[0], [][2]string{{"class", "intrusion_detection"}, {"method", "getContent"}, {"mode", "add"}, {"data", "0"}, {"baseurl", srv.URL}})
 	wantFields(t, lastCall(t, calls), [][2]string{{"enabled", "1"}, {"maxretry", "5"}, {"intrusion[0][host]", "10.0.0.9"}, {"intrusion[0][whitelist_enabled]", "1"},
 		{"class", "intrusion_detection"}, {"method", "put"}, {"mode", "add"}, {"intrusion[1][host]", "10.0.0.1"}, {"intrusion[1][whitelist_enabled]", "1"}, {"baseurl", srv.URL}})
 	// already listed: nothing is saved; delete drops that host's rows only
@@ -1705,6 +1706,7 @@ func TestPortalWhitelists(t *testing.T) {
 	if err := cp.setFirewall(ctx, "10.0.0.7", true); err != nil {
 		t.Fatal(err)
 	}
+	wantFields(t, (*calls)[0], [][2]string{{"class", "firewall"}, {"method", "getContent"}, {"mode", "add"}, {"data", "0"}, {"baseurl", srv.URL}})
 	wantFields(t, lastCall(t, calls), [][2]string{{"enabled", "1"}, {"rules[0]", "x"},
 		{"firewall_whitelist_id[]", "3"}, {"whitelist_host[]", "10.0.0.5"}, {"whitelist_description[]", "otro"},
 		{"firewall_whitelist_id[]", "4"}, {"whitelist_host[]", "10.0.0.1"}, {"whitelist_description[]", "Utilidades XORCOM F-04"},

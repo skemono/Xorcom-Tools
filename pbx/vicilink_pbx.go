@@ -207,9 +207,10 @@ func memberIDs(st LinkPBXState, nums []string) ([]string, error) {
 
 var reIntrusionRow = regexp.MustCompile(`^intrusion\[([0-9]+)\]\[(host|whitelist_enabled)\]$`)
 
-// settingsForm loads the one settings form of a class.
+// settingsForm loads the one settings form of a class the way the portal menu does (pbx_request defaults:
+// getContent, mode add, data 0).
 func (cp *PortalSession) settingsForm(ctx context.Context, class, formID string) ([][2]string, error) {
-	r, err := cp.pt.request(ctx, class, "getContent", "edit", "")
+	r, err := cp.pt.request(ctx, class, "getContent", "add", "0")
 	if err != nil {
 		return nil, err
 	}
