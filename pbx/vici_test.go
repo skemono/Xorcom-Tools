@@ -386,7 +386,7 @@ func cannedVici(drop string) string {
 		{"campaigns", "campaign_id\tcampaign_name\tactive\tdial_prefix\tlocal_call_time\tcampaign_recording\tdial_statuses\tdial_method\tdial_timeout\tomit_phone_code\n" +
 			"F04C42\tCamp 42\tY\t942\t9am-9pm\tNEVER\t NEW -\tRATIO\t25\tY\n"},
 		{"lists", "list_id\tlist_name\tcampaign_id\tactive\tleads\n42001\tLista\tF04C42\tN\t7\n"},
-		{"users", "user\n94201\n94202\n"},
+		{"users", "user\tfull_name\n94201\tRemote agent XCOM42\n94202\tRemote agent XCOM42\n"},
 		{"agents", "remote_agent_id\tuser_start\tconf_exten\tstatus\tcampaign_id\tnumber_of_lines\n3\t94201\t8600051\tACTIVE\tF04C42\t2\n"},
 		{"campstatuses", "campaign_id\tstatus\tstatus_name\tselectable\nF04C42\tSINAG\tSin atender\tN\n"},
 		{"recycles", "recycle_id\tcampaign_id\tstatus\tattempt_delay\tattempt_maximum\tactive\n9\tF04C42\tNA\t1800\t3\tY\n"},
@@ -433,6 +433,9 @@ func TestParseViciState(t *testing.T) {
 	}
 	if !reflect.DeepEqual(st.Users, []string{"94201", "94202"}) {
 		t.Errorf("users: %v", st.Users)
+	}
+	if st.UserNames["94202"] != "Remote agent XCOM42" {
+		t.Errorf("user names: %v", st.UserNames)
 	}
 	if want := (ViciRemoteAgent{ID: 3, UserStart: "94201", ConfExten: "8600051", Status: "ACTIVE", Campaign: "F04C42", Lines: 2}); len(st.Agents) != 1 || st.Agents[0] != want {
 		t.Errorf("agents: %+v", st.Agents)

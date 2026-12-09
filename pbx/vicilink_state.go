@@ -11,9 +11,9 @@ import (
 type LinkAsk struct{ Site, ViciVoiceIP, RingGroup string }
 
 type XTrunk struct {
-	ID, CosID               int
-	Description, Tech, Host string
-} // Host = outgoing_host, else incoming_host
+	ID, CosID                    int
+	Description, Tech, Host, Peer string
+} // Host = outgoing_host, else incoming_host; Peer = outgoing_username, the SIP peer name
 
 type XRingGroup struct {
 	ID, MusicGroupID, RingbackID, DestinationID, RingTime int
@@ -74,7 +74,7 @@ func linkStateScript(a LinkAsk) string {
 	q("modules", "SELECT name FROM ombu_modules WHERE name = 'supervision';")
 	// non-secret columns only: the trunk tables hold passwords
 	q("trunks", "SELECT t.trunk_id AS id, IFNULL(t.description, '') AS description, IFNULL(t.technology, '') AS technology, "+
-		"IFNULL(t.class_of_service_id, 0) AS cos, IF(IFNULL(s.outgoing_host, '') <> '', s.outgoing_host, IFNULL(s.incoming_host, '')) AS host "+
+		"IFNULL(t.class_of_service_id, 0) AS cos, IF(IFNULL(s.outgoing_host, '') <> '', s.outgoing_host, IFNULL(s.incoming_host, '')) AS host, IFNULL(s.outgoing_username, '') AS peer "+
 		"FROM ombu_trunks t LEFT JOIN ombu_sip_trunks s USING (trunk_id) ORDER BY t.trunk_id;")
 	q("ringgroups", "SELECT ring_group_id AS id, extension, IFNULL(description, '') AS description, IFNULL(strategy, '') AS strategy, "+
 		"IFNULL(ringtime, 0) AS ring_time, IFNULL(music_group_id, 0) AS music_group_id, IFNULL(ringback_sound_id, 0) AS ringback_id, "+
@@ -133,7 +133,7 @@ func parseLinkPBXState(out string, ask LinkAsk) (LinkPBXState, error) {
 	}
 	st.Addrs, st.RouteSrc = allMatches(reInet, sec["addrs"]), firstMatch(reSrc, sec["route"])
 	for _, r := range parseBatch(sec["trunks"]) {
-		st.Trunks = append(st.Trunks, XTrunk{ID: atoiS(r["id"]), CosID: atoiS(r["cos"]), Description: r["description"], Tech: r["technology"], Host: r["host"]})
+		st.Trunks = append(st.Trunks, XTrunk{ID: atoiS(r["id"]), CosID: atoiS(r["cos"]), Description: r["description"], Tech: r["technology"], Host: r["host"], Peer: r["peer"]})
 	}
 	members := map[string][]string{}
 	for _, r := range parseBatch(sec["rgmembers"]) {

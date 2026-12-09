@@ -64,6 +64,7 @@ type ViciState struct {
 	Campaigns    []ViciCampaign
 	Lists        []ViciList
 	Users        []string
+	UserNames    map[string]string // user -> full name
 	Agents       []ViciRemoteAgent
 	CampStatuses []ViciCampStatus
 	Recycles     []ViciRecycle
@@ -136,7 +137,7 @@ func viciStateScript(a ViciAsk) string {
 		"IFNULL(dial_timeout, 0) AS dial_timeout, IFNULL(omit_phone_code, 'N') AS omit_phone_code FROM vicidial_campaigns;")
 	q("lists", "SELECT l.list_id, IFNULL(l.list_name, '') AS list_name, IFNULL(l.campaign_id, '') AS campaign_id, l.active, "+
 		"(SELECT COUNT(*) FROM vicidial_list v WHERE v.list_id = l.list_id) AS leads FROM vicidial_lists l;")
-	q("users", "SELECT user FROM vicidial_users WHERE user REGEXP '^9[0-9]{4}$';")
+	q("users", "SELECT user, IFNULL(full_name, '') AS full_name FROM vicidial_users WHERE user REGEXP '^9[0-9]{4}$';")
 	q("agents", "SELECT remote_agent_id, user_start, IFNULL(conf_exten, '') AS conf_exten, IFNULL(status, '') AS status, "+
 		"IFNULL(campaign_id, '') AS campaign_id, IFNULL(number_of_lines, 0) AS number_of_lines FROM vicidial_remote_agents;")
 	q("campstatuses", "SELECT campaign_id, status, IFNULL(status_name, '') AS status_name, IFNULL(selectable, 'N') AS selectable "+
@@ -232,7 +233,7 @@ func parseViciState(out string, probes []string) (ViciState, error) {
 	if err := needSections(sec, "del ViciDial", need...); err != nil {
 		return ViciState{}, err
 	}
-	st := ViciState{LiveCalls: map[string]int{}, NTPFiles: map[string]string{}, Probes: map[string][]string{}}
+	st := ViciState{UserNames: map[string]string{}, LiveCalls: map[string]int{}, NTPFiles: map[string]string{}, Probes: map[string][]string{}}
 	servers := parseBatch(sec["server"])
 	if len(servers) > 1 {
 		return ViciState{}, errors.New("el ViciDial tiene varios servidores: no soportado")
@@ -260,6 +261,7 @@ func parseViciState(out string, probes []string) (ViciState, error) {
 	}
 	for _, r := range parseBatch(sec["users"]) {
 		st.Users = append(st.Users, r["user"])
+		st.UserNames[r["user"]] = r["full_name"]
 	}
 	for _, r := range parseBatch(sec["agents"]) {
 		st.Agents = append(st.Agents, ViciRemoteAgent{ID: atoiS(r["remote_agent_id"]), UserStart: r["user_start"], ConfExten: r["conf_exten"],

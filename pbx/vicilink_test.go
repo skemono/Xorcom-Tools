@@ -139,7 +139,7 @@ func TestLinkConfigValidate(t *testing.T) {
 func cannedLink(drop string) string {
 	secs := []struct{ name, body string }{
 		{"modules", "name\nsupervision\n"},
-		{"trunks", "id\tdescription\ttechnology\tcos\thost\n4\tViciDIAL 42\tsip\t10\t10.0.0.1\n5\tTigo\tsip\t1\tsip.example.test\n"},
+		{"trunks", "id\tdescription\ttechnology\tcos\thost\tpeer\n4\tViciDIAL 42\tsip\t10\t10.0.0.1\tvicidial42\n5\tTigo\tsip\t1\tsip.example.test\ttigo\n"},
 		{"ringgroups", "id\textension\tdescription\tstrategy\tring_time\tmusic_group_id\tringback_id\tdestination_id\n" +
 			"1\t8100\tViciDIAL 42\tringall\t25\t0\t7\t99\n"},
 		{"rgmembers", "ring_group_id\textension\n1\t2003\n1\t2005\n"},
@@ -175,7 +175,7 @@ func TestParseLinkPBXState(t *testing.T) {
 	if !st.HasCC || !reflect.DeepEqual(st.Addrs, []string{"10.0.0.2"}) || st.RouteSrc != "10.0.0.2" {
 		t.Errorf("basics: %+v", st)
 	}
-	if want := (XTrunk{ID: 4, CosID: 10, Description: "ViciDIAL 42", Tech: "sip", Host: "10.0.0.1"}); len(st.Trunks) != 2 || st.Trunks[0] != want {
+	if want := (XTrunk{ID: 4, CosID: 10, Description: "ViciDIAL 42", Tech: "sip", Host: "10.0.0.1", Peer: "vicidial42"}); len(st.Trunks) != 2 || st.Trunks[0] != want {
 		t.Errorf("trunks: %+v", st.Trunks)
 	}
 	if len(st.RingGroups) != 1 {
@@ -328,14 +328,16 @@ func installed42() (ViciState, LinkPBXState) {
 		DialMethod: "RATIO", DialTimeout: 25, Active: true, OmitPhoneCode: true}}
 	vs.Lists = []ViciList{{ID: "42001", Name: "XORCOM Patsy", Campaign: "XCOM42", Active: true, Leads: 7}}
 	vs.Users = []string{"94201", "94202", "94203"}
+	vs.UserNames = map[string]string{"94201": "Remote agent XCOM42", "94202": "Remote agent XCOM42", "94203": "Remote agent XCOM42"}
 	vs.Agents = []ViciRemoteAgent{{ID: 1, UserStart: "94201", ConfExten: "8888428100", Status: "INACTIVE", Campaign: "XCOM42", Lines: 3}}
 	vs.CampStatuses = []ViciCampStatus{{Campaign: "XCOM42", Status: "SINAG", Name: "Sin agente"}}
 	vs.Recycles = []ViciRecycle{{ID: 1, Campaign: "XCOM42", Status: "SINAG", Delay: 1800, Max: 3, Active: true}}
-	ps.Trunks = []XTrunk{{ID: 5, CosID: 10, Description: "ViciDIAL Vici", Tech: "sip", Host: "10.0.0.1"}}
+	ps.Trunks = []XTrunk{{ID: 5, CosID: 10, Description: "ViciDIAL Vici", Tech: "sip", Host: "10.0.0.1", Peer: "vicidial42"}}
 	ps.RingGroups = []XRingGroup{{ID: 1, Extension: "8100", Description: "ViciDIAL 42", RingTime: 25, Members: []string{"2003"}}}
 	ps.Intrusion = []XWhite{{ID: 1, Host: "10.0.0.1", Enabled: true}}
 	ps.Taken["8100"] = true
 	ps.RingGroupFree = false
+	ps.Addrs = []string{"10.0.0.2"}
 	return vs, ps
 }
 
@@ -475,8 +477,8 @@ func TestPlanLinkToggleOff(t *testing.T) {
 	}
 	// the firewall entry and the NTP files are removed when their toggles go off
 	ps.Firewall = []XWhite{{ID: 3, Host: "10.0.0.1", Description: ViciCarrierDesc}}
-	ps.NTPFile = "server 10.0.0.1 iburst prefer\n"
-	vs.NTPFiles["f04-42.conf"] = "allow 10.0.0.2\n"
+	ps.NTPFile = pbxNTPText("10.0.0.1")
+	vs.NTPFiles["f04-42.conf"] = viciNTPText("42", "10.0.0.2")
 	p = mustPlan(t, vs, ps, c)
 	for _, k := range []string{LkFirewall, LkPBXNTP, LkViciNTP} {
 		if s := stepOf(p, k); s.Action != ActRemove {
@@ -608,8 +610,8 @@ func TestPlanTwoSitesIndependent(t *testing.T) {
 
 func TestPlanUnlink(t *testing.T) {
 	vs, ps := installed42()
-	vs.NTPFiles["f04-42.conf"] = "allow 10.0.0.2\n"
-	ps.NTPFile = "server 10.0.0.1 iburst prefer\n"
+	vs.NTPFiles["f04-42.conf"] = viciNTPText("42", "10.0.0.2")
+	ps.NTPFile = pbxNTPText("10.0.0.1")
 	ps.Firewall = []XWhite{{ID: 3, Host: "10.0.0.1", Description: ViciCarrierDesc}}
 	p, err := PlanUnlink(vs, ps, "42")
 	if err != nil {
@@ -644,7 +646,8 @@ func TestPlanUnlinkLeavesOtherSite(t *testing.T) {
 		ViciCarrier{ID: "manual", Name: "Manual", Active: true})
 	vs.Campaigns = append(vs.Campaigns, ViciCampaign{ID: "XCOM17", Name: "XORCOM Otra"}, ViciCampaign{ID: "VENTAS", Name: "Ventas"})
 	vs.Lists = append(vs.Lists, ViciList{ID: "17001", Name: "XORCOM Otra", Campaign: "XCOM17", Active: true}, ViciList{ID: "999", Name: "Mia", Active: true})
-	vs.Users = append(vs.Users, "91701", "91702", "1234")
+	vs.Users = append(vs.Users, "91701", "91702", "91700", "1234")
+	vs.UserNames["91701"], vs.UserNames["91702"] = "Remote agent XCOM17", "Remote agent XCOM17"
 	vs.Agents = append(vs.Agents, ViciRemoteAgent{ID: 2, UserStart: "91701", ConfExten: "8888178100", Status: "ACTIVE", Campaign: "XCOM17", Lines: 2})
 	vs.CampStatuses = append(vs.CampStatuses, ViciCampStatus{Campaign: "XCOM17", Status: "SINAG"})
 	vs.Recycles = append(vs.Recycles, ViciRecycle{ID: 2, Campaign: "XCOM17", Status: "SINAG"})
@@ -801,5 +804,211 @@ func TestRunLinkNeverRunsBlocked(t *testing.T) {
 	got := RunLink(context.Background(), plan, func(_ context.Context, s LinkStep) error { ran = append(ran, s.Kind); return nil }, func(int) {})
 	if !reflect.DeepEqual(ran, []string{LkCarrier}) || got[1].Status != CbNotRun || got[1].Error != "ya existe" || got[2].Status != CbNotRun {
 		t.Errorf("ran %v got %+v", ran, got)
+	}
+}
+
+// ---- fix round 1: objects are recognized by content ----
+
+func TestPlanLinkRefusesOtherPBXSite(t *testing.T) { // review probe 1
+	vs, _ := installed42()
+	c := cfg42()
+	c.PBXVoiceIP = "10.0.0.3"
+	if _, err := PlanLink(vs, pbxEmpty(), c); err == nil || !strings.Contains(err.Error(), "el sitio 42 es de la PBX 10.0.0.2") {
+		t.Errorf("err=%v", err)
+	}
+}
+
+func TestPlanLinkKeptListIsTaken(t *testing.T) { // review probe 10
+	vs := viciEmpty()
+	vs.Lists = []ViciList{{ID: "42001", Name: "XORCOM Patsy", Campaign: "XCOM42", Active: false, Leads: 7}}
+	c := cfg42()
+	c.PBXVoiceIP, c.PBXName = "10.0.0.3", "Otra"
+	p := mustPlan(t, vs, pbxEmpty(), c)
+	if s := stepOf(p, LkList); s.Status != CbBlocked || !strings.Contains(s.Error, "42001") {
+		t.Errorf("list: %+v", s)
+	}
+}
+
+func TestPlanLinkForeignSiteObjects(t *testing.T) { // review probe 8: a campaign named XORCOM-... is not proof
+	vs := viciEmpty()
+	vs.Campaigns = []ViciCampaign{{ID: "XCOM42", Name: "XORCOM-pruebas"}}
+	vs.Agents = []ViciRemoteAgent{{ID: 7, UserStart: "94201", Campaign: "XCOM42", Lines: 1, Status: "INACTIVE"}}
+	vs.Users = []string{"94205"}
+	vs.UserNames = map[string]string{"94205": "Remote agent XCOM42"}
+	p := mustPlan(t, vs, pbxEmpty(), cfg42())
+	for _, k := range []string{LkCampaign, LkAgent, LkUsers} {
+		if s := stepOf(p, k); s.Status != CbBlocked {
+			t.Errorf("%s: %+v", k, s)
+		}
+	}
+	u, _ := PlanUnlink(vs, pbxEmpty(), "42")
+	if len(u.Steps) != 0 || len(u.DelUsers) != 0 {
+		t.Errorf("without its carrier nothing is F-04's: %s", planKinds(u))
+	}
+}
+
+func TestPlanUnlinkKeepsHandMadeTrunk(t *testing.T) { // review probe 2
+	vs, ps := installed42()
+	ps.Trunks = []XTrunk{{ID: 31, CosID: 3, Description: "ViciDIAL", Host: "10.0.0.1", Peer: "vicidial"}, {ID: 40, CosID: 10, Description: "ViciDIAL Vici", Host: "10.0.0.1", Peer: "vicidial42"}}
+	p, err := PlanUnlink(vs, ps, "42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := stepOf(p, LkTrunk); s.Label != "Troncal ViciDIAL Vici" {
+		t.Errorf("trunk: %+v", s)
+	}
+	ps.Trunks = ps.Trunks[:1]
+	if p, _ = PlanUnlink(vs, ps, "42"); stepOf(p, LkTrunk).Kind != "" {
+		t.Error("a hand-made trunk is never removed")
+	}
+	ps.Trunks = []XTrunk{{ID: 31, CosID: 3, Description: "ViciDIAL", Host: "10.0.0.1", Peer: "vicidial"}, {ID: 40, CosID: 10, Description: "ViciDIAL Vici", Host: "10.0.0.1", Peer: "vicidial42"}}
+	if c, ok := InstalledConfig(vs, ps, "42"); !ok || c.CosID != 10 {
+		t.Errorf("cos %d ok %v", c.CosID, ok)
+	}
+}
+
+func TestPlanLinkRenamedTrunk(t *testing.T) { // review probe 7: the peer name is the key, not the description
+	vs, ps := installed42()
+	c := cfg42()
+	c.ViciName = "Vici Central"
+	p := mustPlan(t, vs, ps, c)
+	if s := stepOf(p, LkTrunk); s.Action != ActChange || s.Status != CbNew || !strings.Contains(s.After, "ViciDIAL Vici Central") {
+		t.Errorf("trunk: %+v", s)
+	}
+}
+
+func TestPlanLinkRefusesEmptyNames(t *testing.T) { // review probe 6
+	ps := pbxEmpty()
+	ps.Trunks = []XTrunk{{ID: 31, CosID: 3, Description: "ViciDIAL", Host: "10.0.0.1"}}
+	for _, mod := range []func(*LinkConfig){func(c *LinkConfig) { c.ViciName = "" }, func(c *LinkConfig) { c.PBXName = "?!" }} {
+		c := cfg42()
+		mod(&c)
+		if _, err := PlanLink(viciEmpty(), ps, c); err == nil {
+			t.Error("an empty name must be refused")
+		}
+	}
+}
+
+func TestPlanLinkMoH(t *testing.T) { // review probe 4
+	vs, ps := installed42()
+	c := cfg42()
+	c.NoAnswer, c.MoH = false, true
+	p := mustPlan(t, vs, ps, c)
+	if s := stepOf(p, LkRingGroup); s.Action != ActChange || s.Status != CbNew {
+		t.Errorf("ring group: %+v", s)
+	}
+	ps.RingGroups[0].RingbackID = 1
+	ic, _ := InstalledConfig(vs, ps, "42")
+	if !ic.MoH {
+		t.Error("MoH is read back from the ring group")
+	}
+	if p = mustPlan(t, vs, ps, c); stepOf(p, LkRingGroup).Status != CbSkip {
+		t.Errorf("ring group: %+v", stepOf(p, LkRingGroup))
+	}
+}
+
+func TestPlanLinkRefusesOtherVici(t *testing.T) { // review probe 5
+	_, ps := installed42()
+	vb := viciEmpty()
+	vb.ServerIP, vb.Addrs = "10.0.0.50", []string{"10.0.0.50"}
+	c := cfg42()
+	c.Site, c.ViciVoiceIP, c.RingGroup, c.ViciName = NextSiteCode(vb), "10.0.0.50", "8101", "B"
+	ps.RingGroupFree = true
+	if _, err := PlanLink(vb, ps, c); err == nil || !strings.Contains(err.Error(), "Quitar") {
+		t.Errorf("err=%v", err)
+	}
+}
+
+func TestPlanLinkUsersByFullName(t *testing.T) { // review probe 3
+	vs, ps := installed42()
+	vs.Users = append(vs.Users, "94200", "94277", "94250")
+	vs.UserNames["94200"], vs.UserNames["94277"], vs.UserNames["94250"] = "Ana", "Mia", "Remote agent XCOM42"
+	p := mustPlan(t, vs, ps, cfg42())
+	if !reflect.DeepEqual(p.DelUsers, []string{"94250"}) {
+		t.Errorf("DelUsers %v", p.DelUsers)
+	}
+	u, _ := PlanUnlink(vs, ps, "42")
+	if !reflect.DeepEqual(u.DelUsers, []string{"94201", "94202", "94203", "94250"}) {
+		t.Errorf("unlink DelUsers %v", u.DelUsers)
+	}
+	// a user of the range with another name is a collision, even on an owned site
+	vs.UserNames["94203"] = "Pedro"
+	if s := stepOf(mustPlan(t, vs, ps, cfg42()), LkUsers); s.Status != CbBlocked || !strings.Contains(s.Error, "94203") {
+		t.Errorf("users: %+v", s)
+	}
+}
+
+func TestPlanLinkSecondAgentRunning(t *testing.T) {
+	vs, ps := installed42()
+	vs.Agents = append(vs.Agents, ViciRemoteAgent{ID: 9, UserStart: "94201", Campaign: "XCOM42", Status: "ACTIVE", Lines: 1})
+	if _, err := PlanLink(vs, ps, cfg42()); err == nil {
+		t.Error("any active agent of the campaign refuses")
+	}
+}
+
+func TestVerifyLinkRemove(t *testing.T) { // review probe 9 and the dropped error
+	vs, ps := installed42()
+	un, _ := PlanUnlink(vs, ps, "42")
+	done := append([]LinkStep(nil), un.Steps...)
+	for i := range done {
+		done[i].Status = CbApplied
+	}
+	vs.Carriers, vs.Campaigns, vs.Agents, vs.CampStatuses, vs.Recycles = nil, nil, nil, nil, nil
+	vs.Lists[0].Active = false
+	ps.Trunks, ps.RingGroups = nil, nil
+	for _, s := range VerifyLink(un, done, vs, ps) {
+		if s.Kind == LkUsers && s.Status != CbFailed {
+			t.Errorf("users are still there: %+v", s)
+		}
+	}
+	vs.Users = nil
+	for _, s := range VerifyLink(un, done, vs, ps) {
+		if s.Status != CbApplied {
+			t.Errorf("%+v", s)
+		}
+	}
+	vs.Agents = []ViciRemoteAgent{{UserStart: "94201", Campaign: "XCOM42", Status: "ACTIVE"}}
+	for _, s := range VerifyLink(un, done, vs, ps) {
+		if s.Status != CbFailed || !strings.Contains(s.Error, "no se pudo verificar") {
+			t.Errorf("a refusing re-plan must not pass: %+v", s)
+		}
+	}
+}
+
+func TestPlanLinkNTPExactAndLeftovers(t *testing.T) {
+	vs, ps := installed42()
+	c := cfg42()
+	c.NTP = true
+	ps.NTPFile = pbxNTPText("10.0.0.10")
+	vs.NTPFiles["f04-42.conf"] = viciNTPText("42", "10.0.0.2")
+	vs.NTPRules = []string{"10.0.0.2"}
+	p := mustPlan(t, vs, ps, c)
+	if s := stepOf(p, LkPBXNTP); s.Action != ActChange || s.Status != CbNew {
+		t.Errorf("10.0.0.10 is not 10.0.0.1: %+v", s)
+	}
+	if s := stepOf(p, LkViciNTP); s.Status != CbSkip {
+		t.Errorf("vici ntp: %+v", s)
+	}
+	// Quitar removes a leftover firewall rule even when its file is gone
+	delete(vs.NTPFiles, "f04-42.conf")
+	u, _ := PlanUnlink(vs, ps, "42")
+	if stepOf(u, LkViciNTP).Action != ActRemove {
+		t.Errorf("leftover rule: %s", planKinds(u))
+	}
+}
+
+func TestInstalledConfigFail2banFromState(t *testing.T) {
+	vs, ps := installed42()
+	ps.Intrusion = nil
+	if c, ok := InstalledConfig(vs, ps, "42"); !ok || c.Fail2ban {
+		t.Errorf("ok=%v fail2ban=%v", ok, c.Fail2ban)
+	}
+}
+
+func TestPlanUnlinkRefusesOtherPBX(t *testing.T) {
+	vs, ps := installed42()
+	ps.Addrs = []string{"10.0.0.3"}
+	if _, err := PlanUnlink(vs, ps, "42"); err == nil || !strings.Contains(err.Error(), "10.0.0.2") {
+		t.Errorf("err=%v", err)
 	}
 }

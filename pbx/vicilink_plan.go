@@ -54,6 +54,11 @@ type LinkPlan struct {
 	Warnings           []string
 }
 
+var (
+	reF04Peer = regexp.MustCompile(`^vicidial[0-9]{2}$`)
+	reF04RG   = regexp.MustCompile(`^ViciDIAL [0-9]{2}$`)
+)
+
 var reLinkedCarrier = regexp.MustCompile(`^XCOM[0-9]{2}$`)
 
 func boxOf(kind string) string {
@@ -87,7 +92,7 @@ func objName(pbxName string) string    { return strings.TrimSpace("XORCOM " + li
 func trunkDesc(viciName string) string { return strings.TrimSpace("ViciDIAL " + linkName(viciName)) }
 func rgDesc(site string) string        { return "ViciDIAL " + site }
 
-func ownedName(n string) bool { return strings.HasPrefix(n, "XORCOM") }
+func userFullName(site string) string { return "Remote agent " + campID(site) }
 
 func (vs ViciState) carrierByName(name string) *ViciCarrier {
 	for i, c := range vs.Carriers {
@@ -116,15 +121,33 @@ func (vs ViciState) list(id string) *ViciList {
 	return nil
 }
 
-func (vs ViciState) agentOf(site string) *ViciRemoteAgent {
+// siteAgent is F-04's remote agent: user_start 9<S>01 in campaign XCOM<S>.
+func (vs ViciState) siteAgent(site string) *ViciRemoteAgent {
 	for i, a := range vs.Agents {
-		if a.UserStart == userID(site, 1) || a.Campaign == campID(site) {
+		if a.UserStart == userID(site, 1) && a.Campaign == campID(site) {
 			return &vs.Agents[i]
 		}
 	}
 	return nil
 }
 
+// siteUsers lists the users 9<S>01..9<S>50 that exist: F-04's (by full name) and the rest.
+func (vs ViciState) siteUsers(site string) (own, other []string) {
+	for _, u := range vs.Users {
+		n, err := strconv.Atoi(strings.TrimPrefix(u, "9"+site))
+		if len(u) != 5 || !strings.HasPrefix(u, "9"+site) || err != nil || n < 1 || n > 50 {
+			continue
+		}
+		if vs.UserNames[u] == userFullName(site) {
+			own = append(own, u)
+		} else {
+			other = append(other, u)
+		}
+	}
+	sort.Strings(own)
+	sort.Strings(other)
+	return own, other
+}
 func (vs ViciState) isVici(host string) bool {
 	if host == "" {
 		return false
@@ -140,9 +163,16 @@ func (vs ViciState) isVici(host string) bool {
 	return false
 }
 
-// ownCarrier is the F-04 carrier of a site.
-func ownCarrier(vs ViciState, site string) *ViciCarrier {
+func f04Carrier(vs ViciState, site string) *ViciCarrier {
 	if c := vs.carrierByName(campID(site)); c != nil && c.Description == ViciCarrierDesc {
+		return c
+	}
+	return nil
+}
+
+// ownCarrier is the F-04 carrier of a site when it serves this PBX: the proof that the site is this PBX's.
+func ownCarrier(vs ViciState, site, pbxIP string) *ViciCarrier {
+	if c := f04Carrier(vs, site); c != nil && c.Host == pbxIP {
 		return c
 	}
 	return nil
@@ -178,17 +208,6 @@ func carrierOverlap(vs ViciState, site string, skip *ViciCarrier) string {
 
 func (vs ViciState) hasNTPFile(f string) bool { _, ok := vs.NTPFiles[f]; return ok }
 
-func siteUsers(vs ViciState, site string) []string {
-	var r []string
-	for _, u := range vs.Users {
-		if len(u) == 5 && strings.HasPrefix(u, "9"+site) {
-			r = append(r, u)
-		}
-	}
-	sort.Strings(r)
-	return r
-}
-
 // NextSiteCode returns the lowest site code 10-99 with nothing of it on the Vici; "" means none free.
 func NextSiteCode(vs ViciState) string {
 	for n := 10; n <= 99; n++ {
@@ -197,11 +216,8 @@ func NextSiteCode(vs ViciState) string {
 			carrierOverlap(vs, s, nil) != "" {
 			continue
 		}
-		taken := false
-		for _, u := range vs.Users {
-			taken = taken || u == userID(s, 1)
-		}
-		if !taken {
+		own, other := vs.siteUsers(s)
+		if len(own)+len(other) == 0 {
 			return s
 		}
 	}
@@ -226,26 +242,25 @@ func hasQueue(ps LinkPBXState, ext string) bool {
 	return false
 }
 
-// installedDest is the destination kind the PBX and the remote agent show for the site; "" when none is installed.
 func installedDest(vs ViciState, ps LinkPBXState, site string) string {
 	if ps.ringGroup(site) != nil {
 		return "ringgroup"
 	}
-	if a := vs.agentOf(site); a != nil && hasQueue(ps, strings.TrimPrefix(a.ConfExten, "8888"+site)) {
+	if a := vs.siteAgent(site); a != nil && hasQueue(ps, strings.TrimPrefix(a.ConfExten, "8888"+site)) {
 		return "queue"
 	}
 	return ""
 }
 
-func (ps LinkPBXState) viciTrunk(vs ViciState) *XTrunk {
+// siteTrunk is F-04's trunk: its SIP peer is vicidial<S> and it points at the Vici.
+func (ps LinkPBXState) siteTrunk(site, viciIP string) *XTrunk {
 	for i, t := range ps.Trunks {
-		if strings.HasPrefix(t.Description, "ViciDIAL") && vs.isVici(t.Host) {
+		if t.Peer == "vicidial"+site && t.Host == viciIP {
 			return &ps.Trunks[i]
 		}
 	}
 	return nil
 }
-
 func (ps LinkPBXState) ownFirewall(host string) *XWhite {
 	for i, w := range ps.Firewall {
 		if w.Description == ViciCarrierDesc && w.Host == host {
@@ -258,7 +273,7 @@ func (ps LinkPBXState) ownFirewall(host string) *XWhite {
 // InstalledConfig rebuilds the settings of the link installed for a site from both read states. false means
 // the carrier is missing or its text does not parse ("distinto").
 func InstalledConfig(vs ViciState, ps LinkPBXState, site string) (LinkConfig, bool) {
-	cr := ownCarrier(vs, site)
+	cr := f04Carrier(vs, site)
 	if cr == nil {
 		return LinkConfig{}, false
 	}
@@ -266,18 +281,23 @@ func InstalledConfig(vs ViciState, ps LinkPBXState, site string) (LinkConfig, bo
 	if !ok || c.Site != site {
 		return LinkConfig{}, false
 	}
-	if t := ps.viciTrunk(vs); t != nil {
-		c.ViciVoiceIP, c.CosID = t.Host, t.CosID
-	} else {
+	c.Fail2ban = false
+	for _, t := range ps.Trunks {
+		if t.Peer == "vicidial"+site && vs.isVici(t.Host) {
+			c.ViciVoiceIP, c.CosID = t.Host, t.CosID
+		}
+	}
+	if c.ViciVoiceIP == "" {
 		c.ViciVoiceIP = ps.PeerAddr
 	}
+	ag := vs.siteAgent(site)
 	if g := ps.ringGroup(site); g != nil {
-		c.Dest, c.RingGroup, c.Members = "ringgroup", g.Extension, g.Members
-	} else if a := vs.agentOf(site); a != nil {
-		c.Dest, c.Queue = "queue", strings.TrimPrefix(a.ConfExten, "8888"+site)
+		c.Dest, c.RingGroup, c.Members, c.MoH = "ringgroup", g.Extension, g.Members, g.RingbackID == 1
+	} else if ag != nil {
+		c.Dest, c.Queue = "queue", strings.TrimPrefix(ag.ConfExten, "8888"+site)
 	}
-	if a := vs.agentOf(site); a != nil {
-		c.Lines = a.Lines
+	if ag != nil {
+		c.Lines = ag.Lines
 	}
 	if cp := vs.campaign(campID(site)); cp != nil {
 		c.CallTime, c.Record = cp.CallTime, cp.Recording == "ALLCALLS"
@@ -338,19 +358,35 @@ func sortedCopy(s []string) []string {
 	return r
 }
 
-// planSteps lists what the wanted config needs, without any refusal (the read-back reuses it).
+func pbxNTPText(viciIP string) string { return "server " + viciIP + " iburst prefer\n" }
+
+func viciNTPText(site, pbxIP string) string {
+	return "# Utilidades XORCOM F-04, sitio " + site + "\nallow " + pbxIP + "\n"
+}
+
+func holdName(moh bool) string {
+	if moh {
+		return "música en espera"
+	}
+	return "tono de llamada"
+}
+
+// planSteps lists what the wanted config needs, without any refusal (the read-back reuses it). Objects of
+// the site are F-04's only through its carrier, which serves this PBX; without it they are collisions.
 func planSteps(vs ViciState, ps LinkPBXState, c LinkConfig) LinkPlan {
 	S, camp, lid := c.Site, campID(c.Site), listID(c.Site)
 	plan := LinkPlan{Config: c, Dialplan: CarrierDialplan(c), Account: CarrierAccount(c)}
 	add := func(s LinkStep) { plan.Steps = append(plan.Steps, s) }
 	name := objName(c.PBXName)
+	own := ownCarrier(vs, S, c.PBXVoiceIP)
+	owned := own != nil
 
 	// carrier
-	own, same := ownCarrier(vs, S), vs.carrierByName(camp)
+	same := vs.carrierByName(camp)
 	block := ""
 	switch {
 	case same != nil && own == nil:
-		block = fmt.Sprintf("ya existe un carrier «%s» que no es de F-04", same.Name)
+		block = fmt.Sprintf("ya existe un carrier «%s» que no es de F-04 o es de otra PBX", same.Name)
 	default:
 		block = carrierOverlap(vs, S, own)
 	}
@@ -399,10 +435,10 @@ func planSteps(vs ViciState, ps LinkPBXState, c LinkConfig) LinkPlan {
 	cp := vs.campaign(camp)
 	var d diff
 	block = ""
-	if cp != nil {
-		if !ownedName(cp.Name) {
-			block = fmt.Sprintf("ya existe la campaña %s («%s») y no es de F-04", camp, cp.Name)
-		}
+	if cp != nil && !owned {
+		block = fmt.Sprintf("ya existe la campaña %s («%s») y no es de F-04", camp, cp.Name)
+	}
+	if cp != nil && owned {
 		rec := "NEVER"
 		if c.Record {
 			rec = "ALLCALLS"
@@ -416,19 +452,20 @@ func planSteps(vs ViciState, ps LinkPBXState, c LinkConfig) LinkPlan {
 		d.set("estados a marcar", "«"+cp.DialStatuses+"»", "« NEW -»")
 	}
 	add(piece(LkCampaign, "Campaña "+camp, cp != nil, fmt.Sprintf("RATIO, prefijo 9%s, dial_timeout %d, horario %s", S, c.RingTime, c.CallTime), d, block))
-	campOwned := cp != nil && ownedName(cp.Name)
 
-	// SINAG status and recycle rule
+	// SINAG status and recycle rule (only of an owned campaign)
 	var st *ViciCampStatus
-	for i, s := range vs.CampStatuses {
-		if s.Campaign == camp && s.Status == "SINAG" {
-			st = &vs.CampStatuses[i]
-		}
-	}
 	var rc *ViciRecycle
-	for i, r := range vs.Recycles {
-		if r.Campaign == camp && r.Status == "SINAG" {
-			rc = &vs.Recycles[i]
+	if owned {
+		for i, s := range vs.CampStatuses {
+			if s.Campaign == camp && s.Status == "SINAG" {
+				st = &vs.CampStatuses[i]
+			}
+		}
+		for i, r := range vs.Recycles {
+			if r.Campaign == camp && r.Status == "SINAG" {
+				rc = &vs.Recycles[i]
+			}
 		}
 	}
 	switch {
@@ -454,54 +491,51 @@ func planSteps(vs ViciState, ps LinkPBXState, c LinkConfig) LinkPlan {
 		}
 	}
 
-	// list
+	// list: a kept list of a removed link counts as a taken site
 	ls := vs.list(lid)
 	d, block = diff{}, ""
 	if ls != nil {
-		if !ownedName(ls.Name) || (ls.Campaign != camp && ls.Campaign != "") {
-			block = fmt.Sprintf("ya existe la lista %s («%s») y no es de F-04", lid, ls.Name)
+		switch {
+		case !owned:
+			block = fmt.Sprintf("ya existe la lista %s («%s», %d leads): quedó de un enlace anterior o no es de F-04; use otro código de sitio", lid, ls.Name, ls.Leads)
+		case ls.Campaign != camp && ls.Campaign != "":
+			block = fmt.Sprintf("la lista %s está en la campaña %s, no en la de F-04", lid, ls.Campaign)
 		}
 		d.set("activa", yn(ls.Active), "Y")
 		d.set("campaña", ls.Campaign, camp)
 	}
 	add(piece(LkList, "Lista "+lid, ls != nil, name+", activa", d, block))
 
-	// users
-	ag := vs.agentOf(S)
-	have, wantU := map[string]bool{}, []string{}
-	for _, u := range siteUsers(vs, S) {
+	// users: F-04's are 9<S>01..9<S>50 with its full name; a user of the range with another name is a collision
+	ownU, otherU := vs.siteUsers(S)
+	have, wantU, want := map[string]bool{}, []string{}, map[string]bool{}
+	for _, u := range ownU {
 		have[u] = true
 	}
 	for i := 1; i <= c.Lines; i++ {
-		wantU = append(wantU, userID(S, i))
-	}
-	want := map[string]bool{}
-	for _, u := range wantU {
-		want[u] = true
+		u := userID(S, i)
+		wantU, want[u] = append(wantU, u), true
 		if !have[u] {
 			plan.AddUsers = append(plan.AddUsers, u)
 		}
 	}
-	owned := campOwned || ag != nil
-	if owned {
-		for _, u := range siteUsers(vs, S) {
+	block = ""
+	switch {
+	case !owned && len(ownU)+len(otherU) > 0:
+		block = fmt.Sprintf("ya existe el usuario %s y no es de F-04", append(ownU, otherU...)[0])
+	case owned:
+		for _, u := range otherU {
+			if want[u] && block == "" {
+				block = fmt.Sprintf("ya existe el usuario %s y no es de F-04", u)
+			}
+		}
+		for _, u := range ownU {
 			if !want[u] {
 				plan.DelUsers = append(plan.DelUsers, u)
 			}
 		}
 	}
-	block = ""
-	if !owned {
-		for _, u := range wantU {
-			if have[u] && block == "" {
-				block = fmt.Sprintf("ya existe el usuario %s y no es de F-04", u)
-			}
-		}
-		if block != "" {
-			plan.AddUsers = wantU
-		}
-	}
-	var nHave int
+	nHave := 0
 	for _, u := range wantU {
 		if have[u] {
 			nHave++
@@ -522,13 +556,22 @@ func planSteps(vs ViciState, ps LinkPBXState, c LinkConfig) LinkPlan {
 	if c.Dest == "queue" {
 		conf = "8888" + S + c.Queue
 	}
-	d = diff{}
+	d, block = diff{}, ""
+	var ag *ViciRemoteAgent
+	if owned {
+		ag = vs.siteAgent(S)
+	} else {
+		for _, a := range vs.Agents {
+			if a.Campaign == camp || (len(a.UserStart) == 5 && strings.HasPrefix(a.UserStart, "9"+S)) {
+				block = fmt.Sprintf("ya existe un remote agent (%s) en la campaña %s y no es de F-04", a.UserStart, camp)
+			}
+		}
+	}
 	if ag != nil {
 		d.set("línea de entrada", ag.ConfExten, conf)
 		d.set("líneas", ag.Lines, c.Lines)
-		d.set("campaña", ag.Campaign, camp)
 	}
-	add(piece(LkAgent, "Remote agent "+userID(S, 1), ag != nil, fmt.Sprintf("%d líneas hacia %s, inactivo", c.Lines, conf), d, ""))
+	add(piece(LkAgent, "Remote agent "+userID(S, 1), ag != nil, fmt.Sprintf("%d líneas hacia %s, inactivo", c.Lines, conf), d, block))
 
 	// Vici NTP
 	ntpName := "f04-" + S + ".conf"
@@ -540,30 +583,26 @@ func planSteps(vs ViciState, ps LinkPBXState, c LinkConfig) LinkPlan {
 	switch {
 	case c.NTP:
 		d = diff{}
-		if hasFile && !(strings.Contains(file, "allow "+c.PBXVoiceIP) && rule) {
+		if hasFile && !(normalizeLines(file) == viciNTPText(S, c.PBXVoiceIP) && rule) {
 			d.set("hora", "incompleta", "allow "+c.PBXVoiceIP)
 		}
 		add(piece(LkViciNTP, "Hora para la PBX en el Vici", hasFile, "allow "+c.PBXVoiceIP, d, ""))
-	case hasFile:
+	case hasFile || (owned && rule):
 		add(gone(LkViciNTP, ActRemove, "Hora para la PBX en el Vici", ntpName))
 	}
 
-	// trunk
+	// trunk: F-04's is the one whose SIP peer is vicidial<S> and points at the Vici; the description may change
 	tdesc := trunkDesc(c.ViciName)
-	var ot *XTrunk
+	ot := ps.siteTrunk(S, c.ViciVoiceIP)
 	block = ""
 	for i, t := range ps.Trunks {
-		if t.Host != c.ViciVoiceIP {
-			continue
-		}
-		if t.Description == tdesc {
-			ot = &ps.Trunks[i]
-		} else if block == "" {
+		if t.Host == c.ViciVoiceIP && &ps.Trunks[i] != ot && block == "" {
 			block = fmt.Sprintf("la troncal %s (%d) ya apunta al ViciDIAL %s", t.Description, t.ID, c.ViciVoiceIP)
 		}
 	}
 	d = diff{}
 	if ot != nil {
+		d.set("nombre", ot.Description, tdesc)
 		d.set("clase de servicio", ot.CosID, c.CosID)
 	}
 	add(piece(LkTrunk, "Troncal "+tdesc, ot != nil, "hacia "+c.ViciVoiceIP, d, block))
@@ -584,6 +623,7 @@ func planSteps(vs ViciState, ps LinkPBXState, c LinkConfig) LinkPlan {
 			d.set("número", og.Extension, c.RingGroup)
 			d.set("tiempo de timbre", og.RingTime, c.RingTime)
 			d.set("miembros", strings.Join(sortedCopy(og.Members), " "), strings.Join(sortedCopy(c.Members), " "))
+			d.set("mientras timbra", holdName(og.RingbackID == 1), holdName(c.MoH))
 		}
 		add(piece(LkRingGroup, "Grupo de timbrado "+c.RingGroup, og != nil, fmt.Sprintf("%s, %d s, miembros %s", c.RingGroup, c.RingTime, strings.Join(sortedCopy(c.Members), " ")), d, block))
 	}
@@ -621,10 +661,10 @@ func planSteps(vs ViciState, ps LinkPBXState, c LinkConfig) LinkPlan {
 	switch {
 	case c.NTP:
 		d = diff{}
-		if cur != "" && !strings.Contains(cur, "server "+c.ViciVoiceIP) {
-			d.set("servidor de hora", cur, "server "+c.ViciVoiceIP+" iburst prefer")
+		if cur != "" && normalizeLines(ps.NTPFile) != pbxNTPText(c.ViciVoiceIP) {
+			d.set("servidor de hora", cur, strings.TrimSpace(pbxNTPText(c.ViciVoiceIP)))
 		}
-		add(piece(LkPBXNTP, "Hora desde el Vici", cur != "", "server "+c.ViciVoiceIP+" iburst prefer", d, ""))
+		add(piece(LkPBXNTP, "Hora desde el Vici", cur != "", strings.TrimSpace(pbxNTPText(c.ViciVoiceIP)), d, ""))
 	case cur != "":
 		add(gone(LkPBXNTP, ActRemove, "Hora desde el Vici", cur))
 	}
@@ -651,9 +691,13 @@ func extHolder(ps LinkPBXState, ext string, og *XRingGroup) string {
 	return ""
 }
 
-// running refuses while the campaign may be dialing.
+// running refuses while the campaign may be dialing: any of its agents ACTIVE, or live calls.
 func running(vs ViciState, site string) error {
-	if a := vs.agentOf(site); (a != nil && a.Status == "ACTIVE") || vs.LiveCalls[campID(site)] > 0 {
+	live := vs.LiveCalls[campID(site)] > 0
+	for _, a := range vs.Agents {
+		live = live || (a.Status == "ACTIVE" && (a.Campaign == campID(site) || a.UserStart == userID(site, 1)))
+	}
+	if live {
 		return errors.New("la campaña " + campID(site) + " está marcando: " + linkStopFirst)
 	}
 	return nil
@@ -664,27 +708,30 @@ func PlanLink(vs ViciState, ps LinkPBXState, c LinkConfig) (LinkPlan, error) {
 	if err := c.Validate(); err != nil {
 		return LinkPlan{}, err
 	}
+	if linkName(c.ViciName) == "" || linkName(c.PBXName) == "" {
+		return LinkPlan{}, errors.New("falta el nombre del servidor ViciDial o de la PBX para nombrar lo que se crea")
+	}
 	if err := running(vs, c.Site); err != nil {
 		return LinkPlan{}, err
 	}
+	if cr := f04Carrier(vs, c.Site); cr != nil && cr.Host != c.PBXVoiceIP {
+		return LinkPlan{}, fmt.Errorf("el sitio %s es de la PBX %s: elija otro código de sitio", c.Site, cr.Host)
+	}
 	const immutable = "para cambiar el servidor ViciDial, el código de sitio o el tipo de destino, use Quitar y luego Aplicar"
-	if site, ok := LinkedSite(vs, c.PBXVoiceIP); ok {
-		if site != c.Site {
-			return LinkPlan{}, errors.New(immutable)
-		}
+	if site, ok := LinkedSite(vs, c.PBXVoiceIP); ok && site != c.Site {
+		return LinkPlan{}, errors.New(immutable)
 	}
 	if k := installedDest(vs, ps, c.Site); k != "" && k != c.Dest {
 		return LinkPlan{}, errors.New(immutable)
 	}
-	// another Vici: this site's trunk points elsewhere and none points at the chosen one
-	if ps.ringGroup(c.Site) != nil || ownCarrier(vs, c.Site) != nil {
-		other, same := false, false
-		for _, t := range ps.Trunks {
-			if strings.HasPrefix(t.Description, "ViciDIAL") {
-				same, other = same || t.Host == c.ViciVoiceIP, other || t.Host != c.ViciVoiceIP
-			}
+	// this PBX already holds an F-04 link for another Vici or site
+	for _, t := range ps.Trunks {
+		if reF04Peer.MatchString(t.Peer) && (t.Peer != "vicidial"+c.Site || t.Host != c.ViciVoiceIP) {
+			return LinkPlan{}, errors.New(immutable)
 		}
-		if other && !same {
+	}
+	for _, g := range ps.RingGroups {
+		if reF04RG.MatchString(g.Description) && g.Description != rgDesc(c.Site) {
 			return LinkPlan{}, errors.New(immutable)
 		}
 	}
@@ -692,6 +739,7 @@ func PlanLink(vs ViciState, ps LinkPBXState, c LinkConfig) (LinkPlan, error) {
 }
 
 // PlanUnlink plans Quitar for a site: only what F-04 installed, in reverse order. The list is kept, inactive.
+// The Vici objects are F-04's only through the site's F-04 carrier.
 func PlanUnlink(vs ViciState, ps LinkPBXState, site string) (LinkPlan, error) {
 	if !reSite.MatchString(site) {
 		return LinkPlan{}, errors.New("el código de sitio debe ser de dos dígitos, del 10 al 99")
@@ -700,6 +748,16 @@ func PlanUnlink(vs ViciState, ps LinkPBXState, site string) (LinkPlan, error) {
 		return LinkPlan{}, err
 	}
 	camp := campID(site)
+	cr := f04Carrier(vs, site)
+	if cr != nil && len(ps.Addrs) > 0 {
+		mine := false
+		for _, a := range ps.Addrs {
+			mine = mine || a == cr.Host
+		}
+		if !mine {
+			return LinkPlan{}, fmt.Errorf("el sitio %s es de la PBX %s", site, cr.Host)
+		}
+	}
 	plan := LinkPlan{Remove: true}
 	if c, ok := InstalledConfig(vs, ps, site); ok {
 		plan.Config = c
@@ -707,7 +765,12 @@ func PlanUnlink(vs ViciState, ps LinkPBXState, site string) (LinkPlan, error) {
 	plan.Config.Site = site
 	add := func(s LinkStep) { plan.Steps = append(plan.Steps, s) }
 
-	trunk := ps.viciTrunk(vs)
+	var trunk *XTrunk
+	for i, t := range ps.Trunks {
+		if t.Peer == "vicidial"+site && vs.isVici(t.Host) {
+			trunk = &ps.Trunks[i]
+		}
+	}
 	if cur := strings.TrimSpace(ps.NTPFile); cur != "" {
 		add(gone(LkPBXNTP, ActRemove, "Hora desde el Vici", cur))
 	}
@@ -723,52 +786,43 @@ func PlanUnlink(vs ViciState, ps LinkPBXState, site string) (LinkPlan, error) {
 	if trunk != nil {
 		add(gone(LkTrunk, ActRemove, "Troncal "+trunk.Description, "hacia "+trunk.Host))
 	}
-	if f := "f04-" + site + ".conf"; vs.hasNTPFile(f) {
+	if f := "f04-" + site + ".conf"; vs.hasNTPFile(f) || cr != nil && vs.hasRule(cr.Host) {
 		add(gone(LkViciNTP, ActRemove, "Hora para la PBX en el Vici", f))
 	}
-	ag := vs.agentOf(site)
-	if ag != nil {
-		add(gone(LkAgent, ActRemove, "Remote agent "+ag.UserStart, fmt.Sprintf("%d líneas hacia %s", ag.Lines, ag.ConfExten)))
-	}
-	cp := vs.campaign(camp)
-	if ag != nil || (cp != nil && ownedName(cp.Name)) {
-		for _, u := range siteUsers(vs, site) {
-			n, _ := strconv.Atoi(u[3:])
-			if ag == nil || n <= ag.Lines {
-				plan.DelUsers = append(plan.DelUsers, u)
-			}
+	if cr != nil {
+		if ag := vs.siteAgent(site); ag != nil {
+			add(gone(LkAgent, ActRemove, "Remote agent "+ag.UserStart, fmt.Sprintf("%d líneas hacia %s", ag.Lines, ag.ConfExten)))
 		}
+		plan.DelUsers, _ = vs.siteUsers(site)
 		if len(plan.DelUsers) > 0 {
 			add(gone(LkUsers, ActRemove, "Usuarios del remote agent", fmt.Sprintf("%d usuarios", len(plan.DelUsers))))
 		}
-	}
-	if ls := vs.list(listID(site)); ls != nil && ownedName(ls.Name) {
-		if ls.Active {
-			s := gone(LkList, ActDeactivate, "Lista "+ls.ID+" (se conserva con sus leads)", "activa")
-			s.After = "inactiva"
-			add(s)
-		} else {
-			add(LinkStep{Kind: LkList, Box: "vici", Action: ActDeactivate, Label: "Lista " + ls.ID + " (se conserva con sus leads)",
-				Before: "inactiva", After: linkSkipDone, Status: CbSkip})
+		if ls := vs.list(listID(site)); ls != nil && (ls.Campaign == camp || ls.Campaign == "") {
+			label := "Lista " + ls.ID + " (se conserva con sus leads)"
+			if ls.Active {
+				s := gone(LkList, ActDeactivate, label, "activa")
+				s.After = "inactiva"
+				add(s)
+			} else {
+				add(LinkStep{Kind: LkList, Box: "vici", Action: ActDeactivate, Label: label, Before: "inactiva", After: linkSkipDone, Status: CbSkip})
+			}
 		}
-	}
-	for _, r := range vs.Recycles {
-		if r.Campaign == camp && r.Status == "SINAG" {
-			add(gone(LkRecycle, ActRemove, "Reciclaje de SINAG", fmt.Sprintf("cada %d s, %d intentos", r.Delay, r.Max)))
-			break
+		for _, r := range vs.Recycles {
+			if r.Campaign == camp && r.Status == "SINAG" {
+				add(gone(LkRecycle, ActRemove, "Reciclaje de SINAG", fmt.Sprintf("cada %d s, %d intentos", r.Delay, r.Max)))
+				break
+			}
 		}
-	}
-	for _, s := range vs.CampStatuses {
-		if s.Campaign == camp && s.Status == "SINAG" {
-			add(gone(LkCampStatus, ActRemove, "Estado SINAG (sin agente)", "SINAG"))
-			break
+		for _, s := range vs.CampStatuses {
+			if s.Campaign == camp && s.Status == "SINAG" {
+				add(gone(LkCampStatus, ActRemove, "Estado SINAG (sin agente)", "SINAG"))
+				break
+			}
 		}
-	}
-	if cp != nil && ownedName(cp.Name) {
-		add(gone(LkCampaign, ActRemove, "Campaña "+camp, cp.Name))
-	}
-	if cr := ownCarrier(vs, site); cr != nil {
-		add(gone(LkCarrier, ActRemove, "Carrier "+camp, "XCOM"+site))
+		if cp := vs.campaign(camp); cp != nil {
+			add(gone(LkCampaign, ActRemove, "Campaña "+camp, cp.Name))
+		}
+		add(gone(LkCarrier, ActRemove, "Carrier "+camp, camp))
 	}
 	for _, w := range ps.Intrusion {
 		if vs.isVici(w.Host) || (trunk != nil && w.Host == trunk.Host) {
@@ -779,18 +833,44 @@ func PlanUnlink(vs ViciState, ps LinkPBXState, site string) (LinkPlan, error) {
 	return plan, nil
 }
 
+func (vs ViciState) hasRule(host string) bool {
+	for _, r := range vs.NTPRules {
+		if r == host {
+			return true
+		}
+	}
+	return false
+}
+
 // VerifyLink stamps each applied step from the read-back: a step whose effect is not there fails.
 func VerifyLink(plan LinkPlan, steps []LinkStep, vs ViciState, ps LinkPBXState) []LinkStep {
 	out := append([]LinkStep(nil), steps...)
 	var now LinkPlan
 	if plan.Remove {
-		now, _ = PlanUnlink(vs, ps, plan.Config.Site)
+		var err error
+		if now, err = PlanUnlink(vs, ps, plan.Config.Site); err != nil {
+			for i := range out {
+				if out[i].Status == CbApplied {
+					out[i].Status, out[i].Error = CbFailed, "no se pudo verificar: "+err.Error()
+				}
+			}
+			return out
+		}
 	} else {
 		now = planSteps(vs, ps, plan.Config)
 	}
 	left := map[string]LinkStep{}
 	for _, s := range now.Steps {
 		left[s.Kind] = s
+	}
+	if plan.Remove { // the users are no longer F-04's once the carrier is gone: look for them by name
+		for _, u := range plan.DelUsers {
+			for _, v := range vs.Users {
+				if u == v {
+					left[LkUsers] = LinkStep{Kind: LkUsers, Status: CbNew}
+				}
+			}
+		}
 	}
 	for i, s := range out {
 		if s.Status != CbApplied {
