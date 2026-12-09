@@ -343,3 +343,30 @@ func TestViciCheck(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreLink(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "profiles.json")
+	s, _ := OpenStore(path)
+	p, _ := s.Put(Profile{Name: "P", Host: "10.0.0.2"})
+	v, _ := s.PutVici(ViciProfile{Name: "V", Host: "10.0.0.1"})
+	for _, c := range [][4]string{{"nope", v.ID, "10.0.0.2", "10.0.0.1"}, {p.ID, "nope", "10.0.0.2", "10.0.0.1"}, {p.ID, v.ID, "", "10.0.0.1"}, {p.ID, v.ID, "10.0.0.2", "abc"}} {
+		if err := s.Link(c[0], c[1], c[2], c[3]); err == nil {
+			t.Errorf("Link%v must fail", c)
+		}
+	}
+	if gp, _ := s.Get(p.ID); gp != p {
+		t.Fatalf("failed Link changed the PBX in memory: %+v", gp)
+	}
+	if gv, _ := s.GetVici(v.ID); gv != v {
+		t.Fatalf("failed Link changed the Vici in memory: %+v", gv)
+	}
+	if err := s.Link(p.ID, v.ID, "10.0.0.2", "10.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	s2, _ := OpenStore(path)
+	gp, _ := s2.Get(p.ID)
+	gv, _ := s2.GetVici(v.ID)
+	if gp.Vici != v.ID || gp.VoiceIP != "10.0.0.2" || gv.VoiceIP != "10.0.0.1" {
+		t.Fatalf("link not persisted: %+v %+v", gp, gv)
+	}
+}

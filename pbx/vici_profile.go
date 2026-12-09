@@ -54,17 +54,7 @@ func (v ViciProfile) SSHTarget() Profile {
 
 // ValidateVici rejects servers the channels cannot use. Messages are shown to the user.
 func ValidateVici(v ViciProfile) error {
-	if strings.TrimSpace(v.Name) == "" {
-		return errors.New("el nombre es obligatorio")
-	}
-	host := strings.TrimSpace(v.Host)
-	if host == "" {
-		return errors.New("el host es obligatorio")
-	}
-	if _, _, err := net.SplitHostPort(host); err == nil || strings.ContainsAny(host, "/\\ ") {
-		return errors.New("escriba solo el nombre o la IP del host, sin http:// ni puerto (el puerto va en cada canal)")
-	}
-	if err := validVoiceIP(strings.TrimSpace(v.VoiceIP)); err != nil {
+	if err := validNameHost(v.Name, v.Host, v.VoiceIP); err != nil {
 		return err
 	}
 	u, err := url.Parse(v.WebBase())
@@ -124,6 +114,29 @@ func (s *Store) DeleteVici(id string) error {
 	}
 	s.data.Vicis = append(s.data.Vicis[:i], s.data.Vicis[i+1:]...)
 	return s.save()
+}
+
+// Link ties a PBX to a ViciDial server and sets both voice addresses with one save.
+func (s *Store) Link(pbxID, viciID, pbxVoiceIP, viciVoiceIP string) error {
+	pi, vi := s.index(pbxID), s.viciIndex(viciID)
+	if pi < 0 {
+		return fmt.Errorf("el perfil %q no existe", pbxID)
+	}
+	if vi < 0 {
+		return fmt.Errorf("el ViciDial %q no existe", viciID)
+	}
+	for _, ip := range []string{pbxVoiceIP, viciVoiceIP} {
+		if net.ParseIP(ip) == nil {
+			return fmt.Errorf("la IP de voz %q no es una dirección IP válida", ip)
+		}
+	}
+	oldP, oldV := s.data.Profiles[pi], s.data.Vicis[vi]
+	s.data.Profiles[pi].Vici, s.data.Profiles[pi].VoiceIP, s.data.Vicis[vi].VoiceIP = viciID, pbxVoiceIP, viciVoiceIP
+	if err := s.save(); err != nil {
+		s.data.Profiles[pi], s.data.Vicis[vi] = oldP, oldV
+		return err
+	}
+	return nil
 }
 
 func (s *Store) viciIndex(id string) int {

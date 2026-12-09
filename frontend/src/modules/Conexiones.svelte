@@ -259,7 +259,7 @@
   }
 </script>
 
-{#snippet outcome(ch: string, title: string, enabled: boolean, tilt: string, rs: ChannelResult[] = results, testing: boolean = doing === 'testing')}
+{#snippet outcome(ch: string, title: string, enabled: boolean, tilt: string, rs: ChannelResult[] = results, testing: boolean = doing === 'testing', onTrust: (r: ChannelResult) => void = trust)}
   {@const r = rs.find((x) => x.channel === ch)}
   <div class="outcome" class:fail={r && !r.ok && !r.skipped} aria-live="polite">
     <span class="out-name">{title}</span>
@@ -277,7 +277,7 @@
       <span class="msg">{r.message}</span>
       {#if r.fingerprint}
         <code class="fp">{r.fingerprint}</code>
-        <button type="button" class="btn small" onclick={() => (rs === results ? trust(r) : vtrust(r))}>
+        <button type="button" class="btn small" onclick={() => onTrust(r)}>
           {r.fingerprintChanged ? 'Confiar en la nueva huella' : 'Confiar en esta huella'}
         </button>
       {/if}
@@ -521,8 +521,8 @@
       <h2 class="step-head"><span class="disc">3</span>Prueba de conexión
         {#if vdoing === 'testing'}<span class="aside doing"><span class="spin"></span>Probando los canales…</span>{:else}<span class="aside">«Guardar y probar» la ejecuta</span>{/if}</h2>
       <div class="outcomes vouts two">
-        {@render outcome('web', 'Web', true, '-3deg', vresults, vdoing === 'testing')}
-        {@render outcome('ssh', 'SSH', true, '-1.5deg', vresults, vdoing === 'testing')}
+        {@render outcome('web', 'Web', true, '-3deg', vresults, vdoing === 'testing', vtrust)}
+        {@render outcome('ssh', 'SSH', true, '-1.5deg', vresults, vdoing === 'testing', vtrust)}
       </div>
     </section>
   </form>

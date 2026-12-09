@@ -80,17 +80,7 @@ func (p Profile) APIBase() string {
 
 // Validate rejects profiles the channels cannot use. Messages are shown to the user.
 func Validate(p Profile) error {
-	if strings.TrimSpace(p.Name) == "" {
-		return errors.New("el nombre es obligatorio")
-	}
-	host := strings.TrimSpace(p.Host)
-	if host == "" {
-		return errors.New("el host es obligatorio")
-	}
-	if _, _, err := net.SplitHostPort(host); err == nil || strings.ContainsAny(host, "/\\ ") {
-		return errors.New("escriba solo el nombre o la IP del host, sin http:// ni puerto (el puerto va en cada canal)")
-	}
-	if err := validVoiceIP(p.VoiceIP); err != nil {
+	if err := validNameHost(p.Name, p.Host, p.VoiceIP); err != nil {
 		return err
 	}
 	if p.API.Enabled {
@@ -119,6 +109,21 @@ func Validate(p Profile) error {
 		}
 	}
 	return nil
+}
+
+// validNameHost is the check every server profile shares: name, bare host and optional voice IP.
+func validNameHost(name, host, voiceIP string) error {
+	if strings.TrimSpace(name) == "" {
+		return errors.New("el nombre es obligatorio")
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return errors.New("el host es obligatorio")
+	}
+	if _, _, err := net.SplitHostPort(host); err == nil || strings.ContainsAny(host, "/\\ ") {
+		return errors.New("escriba solo el nombre o la IP del host, sin http:// ni puerto (el puerto va en cada canal)")
+	}
+	return validVoiceIP(strings.TrimSpace(voiceIP))
 }
 
 // validVoiceIP accepts an empty value or an IP address.

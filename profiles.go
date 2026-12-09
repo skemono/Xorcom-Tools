@@ -84,6 +84,9 @@ func (s *ProfileService) Save(p pbx.Profile, sec pbx.Secrets) (pbx.Profile, erro
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if old, ok := s.store.Get(p.ID); ok {
+		p.Vici = old.Vici // only linkPBX edits the link; a stale form must not undo it
+	}
 	saved, err := s.store.Put(p)
 	if err != nil {
 		return pbx.Profile{}, err
@@ -274,18 +277,5 @@ func (s *ProfileService) TrustViciFingerprint(id, fingerprint string) error {
 func (s *ProfileService) linkPBX(pbxID, viciID, pbxVoiceIP, viciVoiceIP string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p, ok := s.store.Get(pbxID)
-	if !ok {
-		return fmt.Errorf("el perfil %q no existe", pbxID)
-	}
-	v, ok := s.store.GetVici(viciID)
-	if !ok {
-		return fmt.Errorf("el ViciDial %q no existe", viciID)
-	}
-	p.Vici, p.VoiceIP, v.VoiceIP = viciID, pbxVoiceIP, viciVoiceIP
-	if _, err := s.store.PutVici(v); err != nil {
-		return err
-	}
-	_, err := s.store.Put(p)
-	return err
+	return s.store.Link(pbxID, viciID, pbxVoiceIP, viciVoiceIP)
 }
