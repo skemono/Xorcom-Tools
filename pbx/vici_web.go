@@ -15,7 +15,8 @@ import (
 var ErrViciAuth = errors.New("el ViciDial rechazó el usuario o la contraseña web")
 
 // reViciRefused finds the refusal sentence admin.php prints with status 200.
-var reViciRefused = regexp.MustCompile(`(?i)(\b[A-Z ]+ NOT (ADDED|MODIFIED|DELETED)[^<\n]*|you do not have permission[^<\n]*)`)
+// It runs on the raw HTML so the tail stops at the closing tag; the uppercase phrase is case-sensitive.
+var reViciRefused = regexp.MustCompile(`\b[A-Z][A-Z0-9_ ]* NOT (?:ADDED|MODIFIED|DELETED)[^<\n]{0,120}|(?i:you do not have permission)[^<\n]{0,120}`)
 
 // ViciWeb drives the ViciDial admin web (admin.php) with HTTP Basic auth.
 type ViciWeb struct {
@@ -56,8 +57,8 @@ func (w *ViciWeb) do(ctx context.Context, method, rawQuery, body string) (string
 		return "", fmt.Errorf("ViciDial: HTTP %d", resp.StatusCode)
 	}
 	page := string(b)
-	if m := reViciRefused.FindString(plainText(page)); m != "" {
-		return page, errors.New("ViciDial: " + hidePass(m, w.pass))
+	if m := reViciRefused.FindString(page); m != "" {
+		return page, errors.New("ViciDial: " + hidePass(plainText(m), w.pass))
 	}
 	return page, nil
 }

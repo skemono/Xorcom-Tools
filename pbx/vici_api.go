@@ -79,7 +79,7 @@ func (a *ViciAPI) Version(ctx context.Context) (string, error) {
 	}
 	v, ok := strings.CutPrefix(r, "VERSION:")
 	if !ok {
-		return "", fmt.Errorf("ViciDial: respuesta inesperada a version: %q", r)
+		return "", fmt.Errorf("ViciDial: respuesta inesperada a version: %q", hidePass(r, a.pass))
 	}
 	v, _, _ = strings.Cut(v, "|")
 	return strings.TrimSpace(v), nil

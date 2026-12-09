@@ -208,3 +208,29 @@ func TestViciWebErrorsHidePassword(t *testing.T) {
 		t.Fatalf("transport err = %v", err)
 	}
 }
+
+func TestViciWebRefusalIsBounded(t *testing.T) {
+	page := "<html><body><div>Menu Home Lists</div><b>CARRIER NOT ADDED - Please go back and look at the data you entered</b><br>" +
+		"<a href=x>Back to carriers</a> <footer>VICIDIAL footer text 2026 all rights reserved and more trailing words here</footer></body></html>"
+	srv, _ := viciServer(t, 200, viciOK(page))
+	_, err := NewViciWeb(srv.URL+"/vicidial", "admin", "s3cret").Post(context.Background(), [][2]string{{"ADD", "211111111111"}})
+	if err == nil || !strings.Contains(err.Error(), "CARRIER NOT ADDED - Please go back and look at the data you entered") ||
+		strings.Contains(err.Error(), "footer") || strings.Contains(err.Error(), "Menu") || len(err.Error()) > 200 {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestViciWebHelpTextIsNotRefusal(t *testing.T) {
+	srv, _ := viciServer(t, 200, viciOK("<html><p>If the lead was not added to the hopper, check the list.</p></html>"))
+	if _, err := NewViciWeb(srv.URL+"/vicidial", "admin", "s3cret").Get(context.Background(), nil); err != nil {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestViciWebPermissionRefusal(t *testing.T) {
+	srv, _ := viciServer(t, 200, viciOK("<html><font>You do not have permission to view this page</font><div>footer</div></html>"))
+	_, err := NewViciWeb(srv.URL+"/vicidial", "admin", "s3cret").Get(context.Background(), nil)
+	if err == nil || !strings.Contains(err.Error(), "do not have permission") || strings.Contains(err.Error(), "footer") {
+		t.Fatalf("err = %v", err)
+	}
+}
