@@ -77,7 +77,7 @@ func linkStateScript(a LinkAsk) string {
 		"IFNULL(t.class_of_service_id, 0) AS cos, IF(IFNULL(s.outgoing_host, '') <> '', s.outgoing_host, IFNULL(s.incoming_host, '')) AS host "+
 		"FROM ombu_trunks t LEFT JOIN ombu_sip_trunks s USING (trunk_id) ORDER BY t.trunk_id;")
 	q("ringgroups", "SELECT ring_group_id AS id, extension, IFNULL(description, '') AS description, IFNULL(strategy, '') AS strategy, "+
-		"IFNULL(ring_time, 0) AS ring_time, IFNULL(music_group_id, 0) AS music_group_id, IFNULL(ringback_sound_id, 0) AS ringback_id, "+
+		"IFNULL(ringtime, 0) AS ring_time, IFNULL(music_group_id, 0) AS music_group_id, IFNULL(ringback_sound_id, 0) AS ringback_id, "+
 		"IFNULL(destination_id, 0) AS destination_id FROM ombu_ring_groups ORDER BY extension;")
 	q("rgmembers", "SELECT m.ring_group_id AS ring_group_id, e.extension AS extension FROM ombu_ring_group_members m "+
 		"JOIN ombu_extensions e ON e.extension_id = m.extension_id ORDER BY m.ring_group_id, e.extension;")
