@@ -23,5 +23,8 @@ export type {
     PinRow,
     Profile,
     SSHConfig,
-    Secrets
+    Secrets,
+    ViciProfile,
+    ViciSecrets,
+    ViciWebConfig
 } from "./models.js";

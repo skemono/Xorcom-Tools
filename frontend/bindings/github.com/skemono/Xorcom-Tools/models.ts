@@ -72,6 +72,7 @@ export interface ProfileView {
 export interface ProfilesView {
     "active": string;
     "profiles": ProfileView[] | null;
+    "vicis": ViciView[] | null;
 
     /**
      * backup path of a corrupt profiles file, reported once
@@ -90,4 +91,15 @@ export interface UpdateInfo {
     "current": string;
     "latest": string;
     "available": boolean;
+}
+
+export interface ViciSecretFlags {
+    "web": boolean;
+    "ssh": boolean;
+    "sshKey": boolean;
+}
+
+export interface ViciView {
+    "profile": pbx$0.ViciProfile;
+    "has": ViciSecretFlags;
 }

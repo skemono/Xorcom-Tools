@@ -1,5 +1,5 @@
 import { ProfileService } from '../bindings/github.com/skemono/Xorcom-Tools'
-import type { ProfileView } from '../bindings/github.com/skemono/Xorcom-Tools'
+import type { ProfileView, ViciView } from '../bindings/github.com/skemono/Xorcom-Tools'
 
 export type Toast = {
   id: number
@@ -12,6 +12,7 @@ export type Toast = {
 export const app = $state({
   active: '',
   profiles: [] as ProfileView[],
+  vicis: [] as ViciView[],
   recovered: '',
   busy: false, // a tool is WRITING to the PBX: navigation and the PBX switch lock until it ends
   calls: 0, // PBX calls in flight (reads and writes): the PBX sign says it is talking to the PBX
@@ -22,6 +23,7 @@ export async function reload() {
   const v = await ProfileService.List()
   app.active = v.active
   app.profiles = v.profiles ?? []
+  app.vicis = v.vicis ?? []
   app.recovered = v.recovered
 }
 

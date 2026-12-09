@@ -30,6 +30,10 @@ export function Delete(id: string): $CancellablePromise<void> {
     return $Call.ByID(4049605311, id);
 }
 
+export function DeleteVici(id: string): $CancellablePromise<void> {
+    return $Call.ByID(1527556386, id);
+}
+
 export function List(): $CancellablePromise<$models.ProfilesView> {
     return $Call.ByID(3633778972);
 }
@@ -56,6 +60,13 @@ export function Save(p: pbx$0.Profile, sec: pbx$0.Secrets): $CancellablePromise<
     return $Call.ByID(2176397137, p, sec);
 }
 
+/**
+ * SaveVici creates (empty ID) or updates a ViciDial server. Empty secret fields keep the stored secrets.
+ */
+export function SaveVici(v: pbx$0.ViciProfile, sec: pbx$0.ViciSecrets): $CancellablePromise<pbx$0.ViciProfile> {
+    return $Call.ByID(2648346532, v, sec);
+}
+
 export function SetActive(id: string): $CancellablePromise<void> {
     return $Call.ByID(3395228430, id);
 }
@@ -68,8 +79,22 @@ export function Test(id: string): $CancellablePromise<pbx$0.ChannelResult[] | nu
 }
 
 /**
+ * TestVici checks the saved server's web and SSH channels (not unsaved form edits).
+ */
+export function TestVici(id: string): $CancellablePromise<pbx$0.ChannelResult[] | null> {
+    return $Call.ByID(808581789, id);
+}
+
+/**
  * TrustFingerprint pins the certificate ("api") or host key ("ssh") the user just accepted.
  */
 export function TrustFingerprint(id: string, channel: string, fingerprint: string): $CancellablePromise<void> {
     return $Call.ByID(1998372302, id, channel, fingerprint);
+}
+
+/**
+ * TrustViciFingerprint pins the SSH host key the user just accepted.
+ */
+export function TrustViciFingerprint(id: string, fingerprint: string): $CancellablePromise<void> {
+    return $Call.ByID(3162235421, id, fingerprint);
 }

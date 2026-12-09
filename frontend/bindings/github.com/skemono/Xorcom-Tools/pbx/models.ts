@@ -122,6 +122,11 @@ export interface CallbackPlan {
     "queues": string[] | null;
     "routes": CallbackRoute[] | null;
     "dialplan": string;
+
+    /**
+     * hand-made files the retire step moves aside
+     */
+    "retire": string[] | null;
     "steps": CallbackStep[] | null;
 
     /**
@@ -227,6 +232,16 @@ export interface CallbackState {
      * how many of the 3 contexts Asterisk has loaded
      */
     "contexts": number;
+
+    /**
+     * hand-made files holding only the 3 contexts: Aplicar moves them aside
+     */
+    "otherFiles": string[] | null;
+
+    /**
+     * hand-made files that also hold other contexts: Aplicar is blocked
+     */
+    "mixedFiles": string[] | null;
     "takenCodes": { [_ in string]?: boolean } | null;
     "waiting": CallbackWaiting[] | null;
 
@@ -322,6 +337,16 @@ export interface Profile {
     "api": APIConfig;
     "ssh": SSHConfig;
     "ami": AMIConfig;
+
+    /**
+     * VoiceIP is the address the PBX answers SIP on, when it differs from Host.
+     */
+    "voiceIP": string;
+
+    /**
+     * Vici is the ID of the linked ViciDial profile, empty when none.
+     */
+    "vici": string;
 }
 
 export interface SSHConfig {
@@ -344,4 +369,34 @@ export interface Secrets {
      */
     "sshKey": string;
     "ami": string;
+}
+
+/**
+ * ViciProfile is a ViciDial server: its admin web/API and the SSH used to read its database.
+ */
+export interface ViciProfile {
+    "id": string;
+    "name": string;
+    "host": string;
+    "voiceIP": string;
+    "web": ViciWebConfig;
+    "ssh": SSHConfig;
+}
+
+/**
+ * ViciSecrets travel UI -> Go only. An empty field means "keep what is stored".
+ */
+export interface ViciSecrets {
+    "web": string;
+    "ssh": string;
+
+    /**
+     * passphrase of the SSH key file
+     */
+    "sshKey": string;
+}
+
+export interface ViciWebConfig {
+    "baseURL": string;
+    "user": string;
 }

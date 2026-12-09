@@ -21,5 +21,7 @@ export type {
     ProfileView,
     ProfilesView,
     SecretFlags,
-    UpdateInfo
+    UpdateInfo,
+    ViciSecretFlags,
+    ViciView
 } from "./models.js";

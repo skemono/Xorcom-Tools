@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -232,5 +234,112 @@ func TestViciWebPermissionRefusal(t *testing.T) {
 	_, err := NewViciWeb(srv.URL+"/vicidial", "admin", "s3cret").Get(context.Background(), nil)
 	if err == nil || !strings.Contains(err.Error(), "do not have permission") || strings.Contains(err.Error(), "footer") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func viciProfileFor(t *testing.T, base string, ssh Profile) ViciProfile {
+	t.Helper()
+	return ViciProfile{ID: "v1", Name: "Vici", Host: ssh.Host, Web: ViciWebConfig{BaseURL: base, User: "admin"}, SSH: ssh.SSH}
+}
+
+func TestStoreVicisRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "profiles.json")
+	s, _ := OpenStore(path)
+	pbx, _ := s.Put(Profile{Name: "P", Host: "10.0.0.2"})
+	v, err := s.PutVici(ViciProfile{Name: " Vici ", Host: "10.0.0.1", Web: ViciWebConfig{User: "admin"}, SSH: SSHConfig{Enabled: true, User: "root"}})
+	if err != nil || v.ID == "" || v.Name != "Vici" || v.SSH.Port != 22 {
+		t.Fatalf("put: %+v %v", v, err)
+	}
+	s2, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := s2.GetVici(v.ID)
+	if !ok || got != v || len(s2.Vicis()) != 1 {
+		t.Fatalf("round trip: %+v %v", got, ok)
+	}
+	if raw, _ := os.ReadFile(path); !strings.Contains(string(raw), `"vicidials"`) {
+		t.Fatalf("file lacks vicidials: %s", raw)
+	}
+	if ps := s2.Profiles(); len(ps) != 1 || ps[0].ID != pbx.ID {
+		t.Fatalf("profiles touched: %+v", ps)
+	}
+}
+
+func TestStoreDeleteViciLinked(t *testing.T) {
+	s, _ := OpenStore(filepath.Join(t.TempDir(), "profiles.json"))
+	v, _ := s.PutVici(ViciProfile{Name: "Vici", Host: "10.0.0.1"})
+	p, _ := s.Put(Profile{Name: "P", Host: "10.0.0.2", Vici: v.ID})
+	if err := s.DeleteVici(v.ID); err == nil || !strings.Contains(err.Error(), "está enlazado a la PBX") {
+		t.Fatalf("linked delete must fail, got %v", err)
+	}
+	p.Vici = ""
+	s.Put(p)
+	if err := s.DeleteVici(v.ID); err != nil || len(s.Vicis()) != 0 {
+		t.Fatalf("unlinked delete: %v", err)
+	}
+}
+
+func TestValidateVici(t *testing.T) {
+	ok := ViciProfile{Name: "V", Host: "10.0.0.1", Web: ViciWebConfig{User: "admin"}, SSH: SSHConfig{Enabled: true, Port: 22, User: "root"}}
+	if err := ValidateVici(ok); err != nil {
+		t.Fatalf("valid rejected: %v", err)
+	}
+	for want, mutate := range map[string]func(v *ViciProfile){
+		"nombre":                          func(v *ViciProfile) { v.Name = " " },
+		"sin http://":                     func(v *ViciProfile) { v.Host = "http://x" },
+		"http://":                         func(v *ViciProfile) { v.Web.BaseURL = "ftp://x" },
+		"usuario web":                     func(v *ViciProfile) { v.Web.User = "" },
+		"SSH del ViciDial es obligatorio": func(v *ViciProfile) { v.SSH.Enabled = false },
+		"IP de voz":                       func(v *ViciProfile) { v.VoiceIP = "300.1.1.1" },
+	} {
+		v := ok
+		mutate(&v)
+		if err := ValidateVici(v); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("want %q, got %v", want, err)
+		}
+	}
+}
+
+func TestViciWebBase(t *testing.T) {
+	if got := (ViciProfile{Host: "10.0.0.1"}).WebBase(); got != "http://10.0.0.1/vicidial" {
+		t.Errorf("default: %q", got)
+	}
+	if got := (ViciProfile{Web: ViciWebConfig{BaseURL: "http://h/vici/"}}).WebBase(); got != "http://h/vici" {
+		t.Errorf("typed: %q", got)
+	}
+}
+
+func TestViciCheck(t *testing.T) {
+	addr, fp := fakeSSH(t, func(cmd string, in []byte) (string, string, int) {
+		switch {
+		case cmd == "uname -n":
+			return "vicibox\n", "", 0
+		case strings.HasSuffix(cmd, " asterisk") && string(in) == "SELECT 1;":
+			return "1\n1\n", "", 0
+		}
+		return "", "unexpected " + cmd, 1
+	})
+	ssh := sshProfile(t, addr, fp)
+	for _, adminStatus := range []int{200, 401} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "non_agent_api.php") {
+				fmt.Fprint(w, "VERSION: 2.14-917a|BUILD: 1")
+				return
+			}
+			w.WriteHeader(adminStatus)
+			fmt.Fprint(w, "<html>ok</html>")
+		}))
+		res := ViciCheck(context.Background(), viciProfileFor(t, srv.URL, ssh), ViciSecrets{Web: "x", SSH: "pw"})
+		srv.Close()
+		if len(res) != 2 || res[0].Channel != "web" || res[1].Channel != "ssh" || !res[1].OK {
+			t.Fatalf("results: %+v", res)
+		}
+		if adminStatus == 200 && (!res[0].OK || res[0].Message != "API 2.14-917a · admin.php aceptado") {
+			t.Errorf("web ok: %+v", res[0])
+		}
+		if adminStatus == 401 && (res[0].OK || !strings.Contains(res[0].Message, "rechazó")) {
+			t.Errorf("web 401: %+v", res[0])
+		}
 	}
 }
