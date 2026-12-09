@@ -39,6 +39,9 @@ type LinkConfig struct {
 	Fail2ban     bool     `json:"fail2ban"`
 	Firewall     bool     `json:"firewall"`
 	NTP          bool     `json:"ntp"`
+	// PBXName and ViciName are the profile names; the service fills them, they only go into object names.
+	PBXName  string `json:"-"`
+	ViciName string `json:"-"`
 }
 
 func DefaultLinkConfig() LinkConfig {
