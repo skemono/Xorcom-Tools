@@ -358,7 +358,9 @@ func sortedCopy(s []string) []string {
 	return r
 }
 
-func pbxNTPText(viciIP string) string { return "server " + viciIP + " iburst prefer\n" }
+func pbxNTPText(viciIP string) string {
+	return "# Utilidades XORCOM F-04: hora desde el ViciDial\nserver " + viciIP + " iburst prefer\n"
+}
 
 func viciNTPText(site, pbxIP string) string {
 	return "# Utilidades XORCOM F-04, sitio " + site + "\nallow " + pbxIP + "\n"

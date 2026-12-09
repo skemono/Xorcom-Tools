@@ -53,61 +53,70 @@ func OpenCallbackPortal(ctx context.Context, p Profile, sec Secrets) (*CallbackP
 
 func (cp *CallbackPortal) Close() { cp.pt.client.CloseIdleConnections() }
 
-// queueTablesSQL finds every other table with a queue_id column (agents, departments, …) and its
-// primary key columns.
-const queueTablesSQL = "SELECT q.table_name AS t, IFNULL(GROUP_CONCAT(k.column_name), '') AS pk FROM information_schema.columns q " +
-	"LEFT JOIN information_schema.columns k ON k.table_schema = q.table_schema AND k.table_name = q.table_name AND k.column_key = 'PRI' " +
-	"WHERE q.table_schema = 'ombutel' AND q.column_name = 'queue_id' AND q.table_name NOT IN ('ombu_queues', 'ombu_queue_params') " +
-	"GROUP BY q.table_name ORDER BY q.table_name;"
+// PortalSession is the portal session F-04 uses; it is F-03's.
+type PortalSession = CallbackPortal
+
+var OpenPortalSession = OpenCallbackPortal
 
 var reTableName = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 
-// queueSnapshot is everything the portal's queue form can save, compared around a save: the queue's
-// row, its CUSTOM params ("param:<name>") and its rows in every other table with a queue_id column
-// ("table:<name>#<n>", sorted). A single-column primary key named *_id is left out: the portal may
-// renumber those rows on a save without changing them.
-func queueSnapshot(ctx context.Context, p Profile, sec Secrets, id int) (map[string]string, error) {
-	tables, err := MySQL(ctx, p, sec, queueTablesSQL)
+// keyedTablesSQL finds every table with a key column (agents, departments, …) and its primary key
+// columns, except the tables in exclude. key and exclude are identifiers (reTableName).
+func keyedTablesSQL(key string, exclude []string) string {
+	skip := "''"
+	for _, t := range exclude {
+		skip += ", '" + t + "'"
+	}
+	return "SELECT q.table_name AS t, IFNULL(GROUP_CONCAT(k.column_name), '') AS pk FROM information_schema.columns q " +
+		"LEFT JOIN information_schema.columns k ON k.table_schema = q.table_schema AND k.table_name = q.table_name AND k.column_key = 'PRI' " +
+		"WHERE q.table_schema = 'ombutel' AND q.column_name = '" + key + "' AND q.table_name NOT IN (" + skip + ") " +
+		"GROUP BY q.table_name ORDER BY q.table_name;"
+}
+
+// keyedRows reads, in one SSH script, the head sections (name, SQL) and every table with a key column
+// holding id, except those in exclude. It returns those tables' rows as "table:<name>#<n>" (sorted, so
+// the order does not matter) and the raw head sections by name. A single-column primary key named *_id
+// is left out of each row: the portal may renumber those rows on a save without changing them.
+func keyedRows(ctx context.Context, p Profile, sec Secrets, key string, id int, exclude []string, head ...[2]string) (map[string]string, map[string]string, error) {
+	for _, n := range append([]string{key}, exclude...) {
+		if !reTableName.MatchString(n) {
+			return nil, nil, fmt.Errorf("identificador inesperado «%s»", n)
+		}
+	}
+	tables, err := MySQL(ctx, p, sec, keyedTablesSQL(key, exclude))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var b strings.Builder
-	sqlSection(&b, "queue", fmt.Sprintf("SELECT * FROM ombu_queues WHERE queue_id = %d;", id))
-	sqlSection(&b, "params", fmt.Sprintf("SELECT name, value FROM ombu_queue_params WHERE queue_id = %d;", id))
+	need := make([]string, 0, len(head)+len(tables))
+	for _, h := range head {
+		sqlSection(&b, h[0], h[1])
+		need = append(need, h[0])
+	}
 	for _, t := range tables {
 		if !reTableName.MatchString(t["t"]) {
-			return nil, fmt.Errorf("la PBX tiene una tabla de colas con un nombre inesperado «%s»", t["t"])
+			return nil, nil, fmt.Errorf("la PBX tiene una tabla con un nombre inesperado «%s»", t["t"])
 		}
-		sqlSection(&b, "table "+t["t"], fmt.Sprintf("SELECT * FROM `%s` WHERE queue_id = %d;", t["t"], id))
+		sqlSection(&b, "table "+t["t"], fmt.Sprintf("SELECT * FROM `%s` WHERE %s = %d;", t["t"], key, id))
+		need = append(need, "table "+t["t"])
 	}
 	out, err := SSHExec(ctx, p, sec.SSH, sec.SSHKey, "bash -s", strings.NewReader(b.String()))
 	if err != nil {
-		return nil, fmt.Errorf("MySQL: %w", err)
+		return nil, nil, fmt.Errorf("MySQL: %w", err)
 	}
 	secs, err := splitSections(out)
 	if err != nil {
-		return nil, err
-	}
-	need := []string{"queue", "params"}
-	for _, t := range tables {
-		need = append(need, "table "+t["t"])
+		return nil, nil, err
 	}
 	for _, n := range need { // a cut-short answer must not look like "nothing there"
 		if _, ok := secs[n]; !ok {
-			return nil, fmt.Errorf("respuesta incompleta de la PBX al leer la cola %d", id)
+			return nil, nil, fmt.Errorf("respuesta incompleta de la PBX al leer %s %d", key, id)
 		}
 	}
-	rows := parseBatch(secs["queue"])
-	if len(rows) != 1 {
-		return nil, fmt.Errorf("la cola %d no existe", id)
-	}
-	snap := rows[0]
-	for _, r := range parseBatch(secs["params"]) {
-		snap["param:"+r["name"]] = r["value"]
-	}
+	snap := map[string]string{}
 	for _, t := range tables {
 		skip := t["pk"]
-		if strings.Contains(skip, ",") || !strings.HasSuffix(skip, "_id") || skip == "queue_id" {
+		if strings.Contains(skip, ",") || !strings.HasSuffix(skip, "_id") || skip == key {
 			skip = "" // a composite key or a non-id key is data
 		}
 		var canon []string
@@ -124,6 +133,29 @@ func queueSnapshot(ctx context.Context, p Profile, sec Secrets, id int) (map[str
 		for i, c := range canon {
 			snap[fmt.Sprintf("table:%s#%d", t["t"], i)] = c
 		}
+	}
+	return snap, secs, nil
+}
+
+// queueSnapshot is everything the portal's queue form can save, compared around a save: the queue's
+// row, its CUSTOM params ("param:<name>") and its rows in every other table with a queue_id column
+// ("table:<name>#<n>", sorted).
+func queueSnapshot(ctx context.Context, p Profile, sec Secrets, id int) (map[string]string, error) {
+	snap, secs, err := keyedRows(ctx, p, sec, "queue_id", id, []string{"ombu_queues", "ombu_queue_params"},
+		[2]string{"queue", fmt.Sprintf("SELECT * FROM ombu_queues WHERE queue_id = %d;", id)},
+		[2]string{"params", fmt.Sprintf("SELECT name, value FROM ombu_queue_params WHERE queue_id = %d;", id)})
+	if err != nil {
+		return nil, err
+	}
+	rows := parseBatch(secs["queue"])
+	if len(rows) != 1 {
+		return nil, fmt.Errorf("la cola %d no existe", id)
+	}
+	for k, v := range rows[0] {
+		snap[k] = v
+	}
+	for _, r := range parseBatch(secs["params"]) {
+		snap["param:"+r["name"]] = r["value"]
 	}
 	return snap, nil
 }

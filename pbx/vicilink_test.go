@@ -2,6 +2,7 @@ package pbx
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1552,5 +1553,286 @@ func TestViciWriterListChangeMovesCampaign(t *testing.T) {
 	}
 	if q := l.api[0]; q.Get("function") != "update_list" || q.Get("campaign_id") != "XCOM42" || q.Get("active") != "Y" {
 		t.Errorf("update_list: %v", q)
+	}
+}
+
+// ---- Task 8: Xorcom-side writes and the step runner ----
+
+func replyJSON(t *testing.T, html, text string) string {
+	b, err := json.Marshal(map[string]any{"state": "success", "html": html, "notification": map[string]string{"text": text}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestPortalCreateViciTrunk(t *testing.T) {
+	srv, calls := recPortal(t, "success")
+	cp := openFake(t, srv)
+	c := carrierCfg()
+	c.ViciName = "42"
+	if err := cp.createViciTrunk(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	wantFields(t, lastCall(t, calls), [][2]string{{"technology", "sip"}, {"description", "ViciDIAL 42"}, {"profile_id", "1"},
+		{"class_of_service_id", "10"}, {"ringtimer", "120"}, {"music_group_id", "1"}, {"sip_codecs[]", "ulaw"}, {"dtmfmode", "rfc2833"},
+		{"outgoing_username", "vicidial42"}, {"outgoing_host", "10.0.0.1"}, {"outgoing_port", "5060"}, {"outgoing_insecure", "port,invite"},
+		{"outgoing_trunk", "1"}, {"outgoing_qualify", "1"}, {"incoming_trunk", "1"}, {"incoming_qualify", "1"},
+		{"class", "trunks"}, {"method", "put"}, {"mode", "add"}, {"baseurl", srv.URL}})
+}
+
+func TestPortalCreateViciRingGroup(t *testing.T) {
+	srv, calls := recPortal(t, "success")
+	cp := openFake(t, srv)
+	c := carrierCfg()
+	for _, moh := range []bool{false, true} {
+		c.MoH, c.NoAnswer = moh, false
+		if err := cp.createViciRingGroup(context.Background(), c, []string{"10", "11"}); err != nil {
+			t.Fatal(err)
+		}
+		back := ""
+		if moh {
+			back = "1"
+		}
+		wantFields(t, lastCall(t, calls), [][2]string{{"extension", "8100"}, {"description", "ViciDIAL 42"}, {"list[]", "10"}, {"list[]", "11"},
+			{"strategy", "ringall"}, {"ringtime", "25"}, {"music_group_id", "1"}, {"ringback_sound_id", back},
+			{"mod_dest", "24"}, {"destination_index", "1"}, {"class", "ring_group"}, {"method", "put"}, {"mode", "add"}, {"baseurl", srv.URL}})
+	}
+}
+
+func TestPortalEditViciObjects(t *testing.T) {
+	rg := `<form id="ring_group_form"><input name="ring_group_id" value="1"><input name="extension" value="8100">` +
+		`<select name="list[]" multiple><option value="10" selected>a</option></select><input name="ringtime" value="30">` +
+		`<select name="ringback_sound_id"><option value="">x</option><option value="7" selected>y</option></select>` +
+		`<input name="class" value="ring_group"><input name="method" value="put"><input name="mode" value="edit"></form>`
+	srv, calls := recPortalReplies(t, replyJSON(t, rg, ""), replyJSON(t, "", "ok"))
+	cp := openFake(t, srv)
+	c := carrierCfg()
+	c.MoH, c.NoAnswer = true, false
+	if err := cp.editViciRingGroup(context.Background(), c, 1, []string{"10", "11"}); err != nil {
+		t.Fatal(err)
+	}
+	wantFields(t, lastCall(t, calls), [][2]string{{"ring_group_id", "1"}, {"extension", "8100"}, {"ringtime", "25"}, {"ringback_sound_id", "7"},
+		{"class", "ring_group"}, {"method", "put"}, {"mode", "edit"}, {"list[]", "10"}, {"list[]", "11"}, {"baseurl", srv.URL}})
+
+	tr := `<form id="trunks_form"><input type="hidden" name="trunk_id" value="4"><input name="description" value="viejo">` +
+		`<input name="class_of_service_id" value="1"><input name="outgoing_username" value="vicidial42"></form>`
+	srv, calls = recPortalReplies(t, replyJSON(t, tr, ""), replyJSON(t, "", "ok"))
+	cp = openFake(t, srv)
+	c.ViciName = "42"
+	if err := cp.editViciTrunk(context.Background(), c, 4); err != nil {
+		t.Fatal(err)
+	}
+	wantFields(t, lastCall(t, calls), [][2]string{{"trunk_id", "4"}, {"description", "ViciDIAL 42"}, {"class_of_service_id", "10"},
+		{"outgoing_username", "vicidial42"}, {"class", "trunks"}, {"method", "put"}, {"mode", "edit"}, {"baseurl", srv.URL}})
+	// another trunk's form is never saved
+	srv, calls = recPortalReplies(t, replyJSON(t, strings.Replace(tr, "vicidial42", "tigo", 1), ""))
+	if err := openFake(t, srv).editViciTrunk(context.Background(), c, 4); err == nil || len(*calls) != 1 {
+		t.Fatalf("a form of another peer: %v, %d requests", err, len(*calls))
+	}
+}
+
+// objPBX answers the object snapshot: the table lookup, then the script with *rg and *members as the rows.
+func objPBX(t *testing.T, rg, members *string, script *string) Profile {
+	addr, fp := fakeSSH(t, func(cmd string, in []byte) (string, string, int) {
+		if cmd == mysqlCmd {
+			return "t\tpk\nombu_ring_group_members\tring_group_id,extension_id\n", "", 0
+		}
+		*script = string(in)
+		return "@@f03 obj\n" + *rg + "@@f03 table ombu_ring_group_members\n" + *members, "", 0
+	})
+	return sshProfile(t, addr, fp)
+}
+
+func TestPortalEditRingGroupGuard(t *testing.T) {
+	rg := "ring_group_id\textension\tringtime\tstrategy\n1\t8100\t30\tringall\n"
+	members := "ring_group_id\textension_id\n1\t10\n"
+	var script string
+	cp := &PortalSession{p: objPBX(t, &rg, &members, &script), sec: Secrets{SSH: "pw"}}
+	ctx := context.Background()
+	allowed := []string{"ringtime", "extension", "ringback_sound_id", "table:ombu_ring_group_members"}
+	err := cp.guardObject(ctx, "ombu_ring_groups", "ring_group_id", 1, "el grupo 8100", allowed, func() error {
+		rg = "ring_group_id\textension\tringtime\tstrategy\n1\t8100\t25\tringall\n"
+		members = "ring_group_id\textension_id\n1\t10\n1\t11\n"
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ringtime and members are the intended fields: %v", err)
+	}
+	if !strings.Contains(script, "SELECT * FROM `ombu_ring_group_members` WHERE ring_group_id = 1;") || !strings.Contains(script, "FROM `ombu_ring_groups` WHERE ring_group_id = 1") {
+		t.Fatalf("the object row and its tables come in one script: %s", script)
+	}
+	err = cp.guardObject(ctx, "ombu_ring_groups", "ring_group_id", 1, "el grupo 8100", allowed, func() error {
+		rg = "ring_group_id\textension\tringtime\tstrategy\n1\t8100\t25\tone_by_one\n"
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "la PBX cambió campos que F-04 no pidió: strategy") {
+		t.Fatalf("a changed strategy must be named: %v", err)
+	}
+}
+
+func TestPortalWhitelists(t *testing.T) {
+	intr := `<form id="intrusion_detection_form"><input name="enabled" value="1"><input name="maxretry" value="5">` +
+		`<input name="intrusion[0][host]" value="10.0.0.9"><input name="intrusion[0][whitelist_enabled]" value="1">` +
+		`<input name="intrusion[{{row-count-placeholder}}][host]" value=""><input name="intrusion[{{row-count-placeholder}}][whitelist_enabled]" value="1">` +
+		`<input name="class" value="intrusion_detection"><input name="method" value="put"><input name="mode" value="add"></form>`
+	ctx := context.Background()
+	srv, calls := recPortalReplies(t, replyJSON(t, intr, ""), replyJSON(t, "", "Configuration has been updated and activated."))
+	cp := openFake(t, srv)
+	if err := cp.setIntrusion(ctx, "10.0.0.1", true); err != nil {
+		t.Fatal(err)
+	}
+	wantFields(t, lastCall(t, calls), [][2]string{{"enabled", "1"}, {"maxretry", "5"}, {"intrusion[0][host]", "10.0.0.9"}, {"intrusion[0][whitelist_enabled]", "1"},
+		{"class", "intrusion_detection"}, {"method", "put"}, {"mode", "add"}, {"intrusion[1][host]", "10.0.0.1"}, {"intrusion[1][whitelist_enabled]", "1"}, {"baseurl", srv.URL}})
+	// already listed: nothing is saved; delete drops that host's rows only
+	srv, calls = recPortalReplies(t, replyJSON(t, intr, ""), replyJSON(t, intr, ""), replyJSON(t, "", "Configuration has been updated and activated."))
+	cp = openFake(t, srv)
+	if err := cp.setIntrusion(ctx, "10.0.0.9", true); err != nil || len(*calls) != 1 {
+		t.Fatalf("an existing host is not added again: %v, %d requests", err, len(*calls))
+	}
+	if err := cp.setIntrusion(ctx, "10.0.0.9", false); err != nil {
+		t.Fatal(err)
+	}
+	wantFields(t, lastCall(t, calls), [][2]string{{"enabled", "1"}, {"maxretry", "5"},
+		{"class", "intrusion_detection"}, {"method", "put"}, {"mode", "add"}, {"baseurl", srv.URL}})
+
+	fw := `<form id="firewall_form"><input name="enabled" value="1"><input name="rules[0]" value="x">` +
+		`<input type="hidden" name="firewall_whitelist_id[]" value="3"><input name="whitelist_host[]" value="10.0.0.5"><input name="whitelist_description[]" value="otro">` +
+		`<input type="hidden" name="firewall_whitelist_id[]" value="4"><input name="whitelist_host[]" value="10.0.0.1"><input name="whitelist_description[]" value="Utilidades XORCOM F-04">` +
+		`<input name="class" value="firewall"><input name="method" value="put"><input name="mode" value="add"></form>`
+	srv, calls = recPortalReplies(t, replyJSON(t, fw, ""), replyJSON(t, "", "Configuration has been applied"))
+	cp = openFake(t, srv)
+	if err := cp.setFirewall(ctx, "10.0.0.7", true); err != nil {
+		t.Fatal(err)
+	}
+	wantFields(t, lastCall(t, calls), [][2]string{{"enabled", "1"}, {"rules[0]", "x"},
+		{"firewall_whitelist_id[]", "3"}, {"whitelist_host[]", "10.0.0.5"}, {"whitelist_description[]", "otro"},
+		{"firewall_whitelist_id[]", "4"}, {"whitelist_host[]", "10.0.0.1"}, {"whitelist_description[]", "Utilidades XORCOM F-04"},
+		{"class", "firewall"}, {"method", "put"}, {"mode", "add"},
+		{"firewall_whitelist_id[]", ""}, {"whitelist_host[]", "10.0.0.7"}, {"whitelist_description[]", "Utilidades XORCOM F-04"}, {"baseurl", srv.URL}})
+	srv, calls = recPortalReplies(t, replyJSON(t, fw, ""), replyJSON(t, "", "Configuration has been applied"))
+	cp = openFake(t, srv)
+	if err := cp.setFirewall(ctx, "10.0.0.1", false); err != nil {
+		t.Fatal(err)
+	}
+	wantFields(t, lastCall(t, calls), [][2]string{{"enabled", "1"}, {"rules[0]", "x"},
+		{"firewall_whitelist_id[]", "3"}, {"whitelist_host[]", "10.0.0.5"}, {"whitelist_description[]", "otro"},
+		{"class", "firewall"}, {"method", "put"}, {"mode", "add"}, {"baseurl", srv.URL}})
+	// the portal says something else: the step fails
+	srv, _ = recPortalReplies(t, replyJSON(t, fw, ""), replyJSON(t, "", "Nada"))
+	if err := openFake(t, srv).setFirewall(ctx, "10.0.0.7", true); err == nil {
+		t.Fatal("an unexpected reply must fail the step")
+	}
+}
+
+func ntpPBX(t *testing.T, reply string, script *string) Profile {
+	addr, fp := fakeSSH(t, func(cmd string, in []byte) (string, string, int) {
+		*script = string(in)
+		return reply, "", 0
+	})
+	return sshProfile(t, addr, fp)
+}
+
+func TestPBXNTPInstallScript(t *testing.T) {
+	var script string
+	p := ntpPBX(t, "STEP 0\n", &script)
+	warn, err := PBXNTPInstall(context.Background(), p, Secrets{SSH: "pw"}, "10.0.0.1")
+	if err != nil || warn != "" {
+		t.Fatalf("warn %q err %v", warn, err)
+	}
+	for _, s := range []string{"/etc/chrony/conf.d/f04-vici.conf", pbxNTPText("10.0.0.1"), "date +%s", "/proc/uptime",
+		"systemctl restart chrony", "chronyc waitsync 10 1", "core show channels count"} {
+		if !strings.Contains(script, s) {
+			t.Errorf("script lacks %q", s)
+		}
+	}
+	// the reload sits behind the zero-calls test and the below -10 s test, nowhere else
+	reload := strings.Index(script, "sip reload")
+	if reload < 0 || reload < strings.Index(script, `"$calls" = 0`) || strings.Index(script, `"$calls" = 0`) < strings.Index(script, `-lt -10`) || strings.Count(script, "sip reload") != 1 {
+		t.Errorf("sip reload must be guarded by step < -10 and 0 calls:\n%s", script)
+	}
+	if _, err := PBXNTPInstall(context.Background(), p, Secrets{SSH: "pw"}, "10.0.0.1; reboot"); err == nil {
+		t.Error("an invalid IP must not reach a script")
+	}
+	if err := PBXNTPRemove(context.Background(), p, Secrets{SSH: "pw"}); err != nil || !strings.Contains(script, "rm -f /etc/chrony/conf.d/f04-vici.conf") {
+		t.Errorf("remove: %v\n%s", err, script)
+	}
+}
+
+func TestPBXNTPInstallWarnsWithCalls(t *testing.T) {
+	var script string
+	for reply, want := range map[string]string{
+		"STEP -42\nBUSY\n":   "el reloj retrocedió 42 s y hay llamadas activas: ejecute «sip reload» cuando estén en 0",
+		"STEP -42\nRELOAD\n": "",
+		"STEP 3\n":            "",
+	} {
+		warn, err := PBXNTPInstall(context.Background(), ntpPBX(t, reply, &script), Secrets{SSH: "pw"}, "10.0.0.1")
+		if err != nil || warn != want {
+			t.Errorf("%q: warn %q err %v", reply, warn, err)
+		}
+	}
+	if _, err := PBXNTPInstall(context.Background(), ntpPBX(t, "nada\n", &script), Secrets{SSH: "pw"}, "10.0.0.1"); err == nil {
+		t.Error("an answer without the step must fail")
+	}
+}
+
+func TestLinkStepRunnerRoutes(t *testing.T) {
+	var script string
+	addr, fp := fakeSSH(t, func(cmd string, in []byte) (string, string, int) {
+		if strings.Contains(string(in), "chronyc waitsync") {
+			script = string(in)
+			return "STEP 0\n", "", 0
+		}
+		return cannedLink(""), "", 0
+	})
+	p := sshProfile(t, addr, fp)
+	srv, calls := recPortal(t, "success")
+	cp := openFake(t, srv)
+	vw := OpenViciWriter(ViciProfile{}, ViciSecrets{})
+	c := carrierCfg()
+	c.ViciName = "42"
+	run := LinkStepRunner(p, Secrets{SSH: "pw"}, cp, vw, LinkPlan{Config: c})
+	ctx := context.Background()
+
+	if err := run(ctx, LinkStep{Kind: LkPBXNTP, Box: "pbx", Action: ActCreate}); err != nil || !strings.Contains(script, "chronyc waitsync") {
+		t.Fatalf("a pbx NTP step runs the script: %v", err)
+	}
+	if err := run(ctx, LinkStep{Kind: LkCarrier, Box: "vici", Action: ActCreate}); err == nil || !strings.Contains(err.Error(), "texto del carrier") {
+		t.Fatalf("a vici step goes to the ViciWriter: %v", err)
+	}
+	if err := run(ctx, LinkStep{Kind: "otro"}); err == nil || !strings.Contains(err.Error(), "paso desconocido") {
+		t.Fatalf("an unknown kind: %v", err)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("none of those touch the portal: %v", *calls)
+	}
+	// a ring group edit reads the state for ids: the trunk is not F-04's to create twice, the group is edited
+	c.Site = "42"
+	run = LinkStepRunner(p, Secrets{SSH: "pw"}, cp, vw, LinkPlan{Config: c})
+	if err := run(ctx, LinkStep{Kind: LkTrunk, Box: "pbx", Action: ActRemove}); err != nil {
+		t.Fatal(err)
+	}
+	wantFields(t, (*calls)[0], [][2]string{{"class", "trunks"}, {"method", "delete"}, {"mode", "delete"}, {"data", "4"}, {"baseurl", srv.URL}})
+	c.Members = []string{"9999"}
+	run = LinkStepRunner(p, Secrets{SSH: "pw"}, cp, vw, LinkPlan{Config: c})
+	if err := run(ctx, LinkStep{Kind: LkRingGroup, Box: "pbx", Action: ActCreate}); err == nil || !strings.Contains(err.Error(), "9999") {
+		t.Fatalf("a member that is no extension must stop the step: %v", err)
+	}
+}
+
+func TestQueueSnapshotUnchanged(t *testing.T) {
+	members := "queue_member_id\tqueue_id\tinterface\tpenalty\n1\t5\tSIP/2000\t0\n2\t5\tSIP/2001\t3\n"
+	fail := false
+	var script string
+	snap, err := queueSnapshot(context.Background(), snapPBX(t, &members, &fail, &script), Secrets{SSH: "pw"}, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"queue_id": "5", "extension": "7510", "strategy": "rrmemory", "param:joinempty": "no",
+		"table:ombu_queue_departments#0": `department_id="3" queue_id="5"`,
+		"table:ombu_queue_members#0":     `interface="SIP/2000" penalty="0" queue_id="5"`,
+		"table:ombu_queue_members#1":     `interface="SIP/2001" penalty="3" queue_id="5"`}
+	if !reflect.DeepEqual(snap, want) {
+		t.Fatalf("the F-03 snapshot changed:\n got %v\nwant %v", snap, want)
 	}
 }
