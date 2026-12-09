@@ -522,3 +522,33 @@ func TestParseViciStateErrors(t *testing.T) {
 		t.Error("an error mark must fail")
 	}
 }
+
+func TestViciStateFailsLoudly(t *testing.T) {
+	for _, name := range []string{"sounds", "firewall", "addrs"} {
+		bad := strings.Replace(cannedVici(""), sectionMark+name+"\n", sectionMark+"error "+name+"\n", 1)
+		if _, err := parseViciState(bad, []string{"9425555", "7000"}); err == nil {
+			t.Errorf("%s: an error mark must fail the read", name)
+		}
+	}
+	addr, fp := fakeSSH(t, func(string, []byte) (string, string, int) {
+		return strings.Replace(cannedVici(""), sectionMark+"sounds\n", sectionMark+"error sounds\n", 1), "", 0
+	})
+	v := ViciProfile{Host: sshProfile(t, addr, fp).Host, SSH: sshProfile(t, addr, fp).SSH}
+	_, err := ReadViciState(context.Background(), v, ViciSecrets{SSH: "pw"}, ViciAsk{Probes: []string{"9425555", "7000"}})
+	if err == nil {
+		t.Error("a missing sounds directory must fail ReadViciState")
+	}
+	s := viciStateScript(ViciAsk{})
+	for _, w := range []string{"error sounds'", "error firewall'", "error addrs'", `[ "$o" = "not running" ]`} {
+		if !strings.Contains(s, w) {
+			t.Errorf("script lacks %q", w)
+		}
+	}
+	// CRLF in a foreign account_entry and sound names with spaces
+	crlf := strings.Replace(cannedVici(""), "\thost=10.0.0.2\n", "\thost=10.0.0.2\r\n", 1)
+	crlf = strings.Replace(crlf, "hola.wav\n", "mi saludo.wav\n", 1)
+	st, err := parseViciState(crlf, []string{"9425555", "7000"})
+	if err != nil || st.Carriers[0].Host != "10.0.0.2" || !reflect.DeepEqual(st.Sounds, []string{"Hola", "adios", "hola", "mi saludo"}) {
+		t.Errorf("crlf/space: %v %+v %v", err, st.Carriers[0], st.Sounds)
+	}
+}

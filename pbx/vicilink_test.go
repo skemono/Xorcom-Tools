@@ -227,7 +227,7 @@ func TestReadLinkPBXState(t *testing.T) {
 		t.Fatalf("one SSH session, got %q", cmds)
 	}
 	for _, s := range []string{"ip route get 10.0.0.1", "dialplan show 8101@cos-all-local", "sip show peer vicidial42", "systemctl is-active firewalld",
-		"chronyc -n sources", "core show channels count", "/etc/chrony/conf.d/f04-vici.conf", "BETWEEN '8100' AND '8199'", "mysql --batch"} {
+		"chronyc -n sources", "core show channels count", "/etc/chrony/conf.d/f04-vici.conf", "REGEXP '^81[0-9]{2}$'", "mysql --batch"} {
 		if !strings.Contains(script, s) {
 			t.Errorf("script lacks %q", s)
 		}
@@ -277,6 +277,27 @@ func TestPatternsOverlap(t *testing.T) {
 	for _, c := range [][2]string{{"_942X.", "_8888X."}, {"_943X.", "_942X."}, {"_942X.", "942"}, {"_9[2-4]X.", "_95X."}, {"_NXX", "_1XX"}, {"f04cid42", "_942X."}} {
 		if PatternsOverlap(c[0], c[1]) {
 			t.Errorf("%q and %q do not overlap", c[0], c[1])
+		}
+	}
+}
+
+func TestLinkStateFailsLoudly(t *testing.T) {
+	for _, name := range []string{"calls", "firewalld"} {
+		bad := strings.Replace(cannedLink(""), sectionMark+name+"\n", sectionMark+"error "+name+"\n", 1)
+		if _, err := parseLinkPBXState(bad, LinkAsk{}); err == nil {
+			t.Errorf("%s: an error mark must fail the read", name)
+		}
+	}
+	addr, fp := fakeSSH(t, func(string, []byte) (string, string, int) {
+		return strings.Replace(cannedLink(""), sectionMark+"calls\n", sectionMark+"error calls\n", 1), "", 0
+	})
+	if _, err := ReadLinkPBXState(context.Background(), sshProfile(t, addr, fp), Secrets{SSH: "pw"}, LinkAsk{}); err == nil {
+		t.Error("a failed calls command must fail ReadLinkPBXState")
+	}
+	s := linkStateScript(LinkAsk{})
+	for _, w := range []string{"error calls'", "grep -q 'active call'", "error firewalld'"} {
+		if !strings.Contains(s, w) {
+			t.Errorf("script lacks %q", w)
 		}
 	}
 }

@@ -105,7 +105,7 @@ func shSection(b *strings.Builder, name, body string) {
 
 // netSections adds the address and route sections both boxes share. other is the other box's voice IP.
 func netSections(b *strings.Builder, other string) {
-	shSection(b, "addrs", "ip -4 -o addr show scope global 2>/dev/null; true")
+	shSection(b, "addrs", "ip -4 -o addr show scope global 2>/dev/null || echo '"+sectionMark+"error addrs'")
 	if other != "" {
 		shSection(b, "route", "ip route get "+other+" 2>/dev/null; true")
 	} else {
@@ -144,11 +144,15 @@ func viciStateScript(a ViciAsk) string {
 	q("recycles", "SELECT recycle_id, campaign_id, status, attempt_delay, attempt_maximum, active FROM vicidial_lead_recycle;")
 	q("calltimes", "SELECT call_time_id FROM vicidial_call_times;")
 	// the audio store directory name is random: never echoed, and mysql's own errors are dropped
-	shSection(&b, "sounds", `d=$(mysql -N asterisk -e "SELECT sounds_web_directory FROM system_settings" </dev/null 2>/dev/null)
-for r in /srv/www/htdocs /var/www/html; do [ -n "$d" ] && [ -d "$r/$d" ] && { ls -1 "$r/$d" 2>/dev/null; break; }; done; true`)
+	// an empty name or a missing directory is an error mark (without the name)
+	shSection(&b, "sounds", `d=$(mysql -N asterisk -e "SELECT sounds_web_directory FROM system_settings" </dev/null 2>/dev/null); f=0
+for r in /srv/www/htdocs /var/www/html; do if [ -n "$d" ] && [ -d "$r/$d" ]; then ls -1 "$r/$d" 2>/dev/null; f=1; break; fi; done
+[ $f = 1 ] || echo '`+sectionMark+`error sounds'`)
 	q("live", "SELECT campaign_id, COUNT(*) AS n FROM vicidial_auto_calls GROUP BY campaign_id;")
 	netSections(&b, a.PBXVoiceIP)
-	shSection(&b, "firewall", "timeout 5 firewall-cmd --state 2>/dev/null; true")
+	// "not running" is an answer (rc != 0); a command that cannot run is an error
+	shSection(&b, "firewall", `o=$(timeout 5 firewall-cmd --state 2>&1); rc=$?
+if [ $rc -eq 0 ] || [ "$o" = "not running" ]; then echo "$o"; else echo '`+sectionMark+`error firewall'; fi`)
 	shSection(&b, "ntpfiles", `for f in `+viciChronyDir+`/f04-*.conf; do [ -e "$f" ] && printf '%s\t%s\n' "${f##*/}" "$(base64 -w0 "$f")"; done; true`)
 	shSection(&b, "ntprules", `grep 'service name="ntp"' /etc/firewalld/zones/public.xml 2>/dev/null; true`)
 	for _, n := range a.Probes {
@@ -244,7 +248,7 @@ func parseViciState(out string, probes []string) (ViciState, error) {
 	}
 	for _, r := range parseBatch(sec["carriers"]) {
 		st.Carriers = append(st.Carriers, ViciCarrier{ID: r["carrier_id"], Name: r["carrier_name"], Description: r["carrier_description"],
-			Host: strings.TrimPrefix(r["host"], "host="), Account: accounts[r["carrier_id"]], Dialplan: r["dialplan_entry"], Active: isYes(r["active"])})
+			Host: strings.TrimRight(strings.TrimPrefix(r["host"], "host="), "\r"), Account: accounts[r["carrier_id"]], Dialplan: r["dialplan_entry"], Active: isYes(r["active"])})
 	}
 	for _, r := range parseBatch(sec["campaigns"]) {
 		st.Campaigns = append(st.Campaigns, ViciCampaign{ID: r["campaign_id"], Name: r["campaign_name"], DialPrefix: r["dial_prefix"],
@@ -272,7 +276,8 @@ func parseViciState(out string, probes []string) (ViciState, error) {
 		st.CallTimes = append(st.CallTimes, r["call_time_id"])
 	}
 	seen := map[string]bool{}
-	for _, f := range strings.Fields(sec["sounds"]) {
+	for _, f := range strings.Split(sec["sounds"], "\n") {
+		f = strings.TrimRight(f, "\r")
 		for _, ext := range []string{".wav", ".gsm"} {
 			if n, ok := strings.CutSuffix(f, ext); ok && n != "" && !seen[n] {
 				seen[n] = true

@@ -86,7 +86,7 @@ func linkStateScript(a LinkAsk) string {
 	q("extensions", "SELECT extension_id AS id, extension AS number, IFNULL(name, '') AS name FROM ombu_extensions ORDER BY extension;")
 	q("classes", "SELECT class_of_service_id AS id, cos AS name, IFNULL(description, '') AS description FROM ombu_classes_of_service ORDER BY class_of_service_id;")
 	q("taken", "SELECT extension FROM (SELECT extension FROM ombu_extensions UNION SELECT extension FROM ombu_ring_groups UNION SELECT extension FROM ombu_queues) x "+
-		"WHERE extension BETWEEN '8100' AND '8199';")
+		"WHERE extension REGEXP '^81[0-9]{2}$';")
 	if a.RingGroup != "" {
 		shSection(&b, "rgprobe", `asterisk -rx "dialplan show `+a.RingGroup+`@cos-all-local"`)
 	} else {
@@ -95,10 +95,13 @@ func linkStateScript(a LinkAsk) string {
 	q("intrusion", "SELECT intrusion_whitelist_id AS id, host, whitelist_enabled AS enabled FROM ombu_intrusion_whitelist;")
 	q("firewall", "SELECT firewall_whitelist_id AS id, host, IFNULL(description, '') AS description FROM ombu_firewall_whitelist;")
 	netSections(&b, a.ViciVoiceIP)
-	shSection(&b, "firewalld", "systemctl is-active firewalld 2>/dev/null; true")
+	// inactive is an answer (rc 3); no answer at all is an error
+	shSection(&b, "firewalld", `o=$(systemctl is-active firewalld 2>/dev/null); rc=$?
+if [ $rc -eq 0 ] || [ $rc -eq 3 ]; then echo "$o"; else echo '`+sectionMark+`error firewalld'; fi`)
 	shSection(&b, "ntp", "chronyc -n sources 2>/dev/null; true")
 	shSection(&b, "ntpfile", "cat "+xorcomChronyFile+" 2>/dev/null; true")
-	shSection(&b, "calls", `asterisk -rx "core show channels count"`)
+	// no parsable count = no answer: 0 calls must never mean "unknown"
+	shSection(&b, "calls", `if o=$(asterisk -rx "core show channels count" 2>/dev/null) && echo "$o" | grep -q 'active call'; then echo "$o"; else echo '`+sectionMark+`error calls'; fi`)
 	peerSection(&b, siteName("vicidial", a.Site))
 	return b.String()
 }
