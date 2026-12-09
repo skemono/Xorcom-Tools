@@ -150,9 +150,9 @@ for r in /srv/www/htdocs /var/www/html; do if [ -n "$d" ] && [ -d "$r/$d" ]; the
 [ $f = 1 ] || echo '`+sectionMark+`error sounds'`)
 	q("live", "SELECT campaign_id, COUNT(*) AS n FROM vicidial_auto_calls GROUP BY campaign_id;")
 	netSections(&b, a.PBXVoiceIP)
-	// "not running" is an answer (rc != 0); a command that cannot run is an error
+	// "not running" is an answer (rc != 0), and so is a missing tool (127); any other failure is an error
 	shSection(&b, "firewall", `o=$(timeout 5 firewall-cmd --state 2>&1); rc=$?
-if [ $rc -eq 0 ] || [ "$o" = "not running" ]; then echo "$o"; else echo '`+sectionMark+`error firewall'; fi`)
+if [ $rc -eq 127 ]; then echo "not running"; elif [ $rc -eq 0 ] || [ "$o" = "not running" ]; then echo "$o"; else echo '`+sectionMark+`error firewall'; fi`)
 	shSection(&b, "ntpfiles", `for f in `+viciChronyDir+`/f04-*.conf; do [ -e "$f" ] && printf '%s\t%s\n' "${f##*/}" "$(base64 -w0 "$f")"; done; true`)
 	shSection(&b, "ntprules", `grep 'service name="ntp"' /etc/firewalld/zones/public.xml 2>/dev/null; true`)
 	for _, n := range a.Probes {

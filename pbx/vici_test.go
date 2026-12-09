@@ -552,3 +552,12 @@ func TestViciStateFailsLoudly(t *testing.T) {
 		t.Errorf("crlf/space: %v %+v %v", err, st.Carriers[0], st.Sounds)
 	}
 }
+
+// A box without firewall-cmd (exit 127) answers "not running", not an error. The branch itself was run by
+// hand with an empty PATH (bash -c): it prints "not running".
+func TestViciFirewallToolMissing(t *testing.T) {
+	s := viciStateScript(ViciAsk{})
+	if !strings.Contains(s, `if [ $rc -eq 127 ]; then echo "not running"; elif`) {
+		t.Error("exit 127 must read as not running")
+	}
+}

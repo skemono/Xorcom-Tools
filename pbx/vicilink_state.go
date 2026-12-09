@@ -95,9 +95,9 @@ func linkStateScript(a LinkAsk) string {
 	q("intrusion", "SELECT intrusion_whitelist_id AS id, host, whitelist_enabled AS enabled FROM ombu_intrusion_whitelist;")
 	q("firewall", "SELECT firewall_whitelist_id AS id, host, IFNULL(description, '') AS description FROM ombu_firewall_whitelist;")
 	netSections(&b, a.ViciVoiceIP)
-	// inactive is an answer (rc 3); no answer at all is an error
+	// inactive is an answer (rc 3), and so is a missing systemctl (127); any other failure is an error
 	shSection(&b, "firewalld", `o=$(systemctl is-active firewalld 2>/dev/null); rc=$?
-if [ $rc -eq 0 ] || [ $rc -eq 3 ]; then echo "$o"; else echo '`+sectionMark+`error firewalld'; fi`)
+if [ $rc -eq 127 ]; then echo inactive; elif [ $rc -eq 0 ] || [ $rc -eq 3 ]; then echo "$o"; else echo '`+sectionMark+`error firewalld'; fi`)
 	shSection(&b, "ntp", "chronyc -n sources 2>/dev/null; true")
 	shSection(&b, "ntpfile", "cat "+xorcomChronyFile+" 2>/dev/null; true")
 	// no parsable count = no answer: 0 calls must never mean "unknown"
