@@ -1094,16 +1094,18 @@ func TestInstalledConfigMoHAnyClass(t *testing.T) {
 
 // viciLab is a Vici that answers per the admin contract: an httptest web/API and a fake SSH for SQL and scripts.
 type viciLab struct {
-	mu      sync.Mutex
-	log     []string          // "POST 241111111111", "GET 31/25", "api:add_user"
-	bodies  map[string]string // "POST 41" -> raw body of the last one
-	api     []url.Values      // API calls
-	cmds    []string          // ssh commands
-	scripts []string          // bash -s stdin
-	refuse  map[string]string // "POST 241111111111" -> reply text
-	campRow func() string     // `SELECT * FROM vicidial_campaigns` reply
-	fwUp    bool              // `firewall-cmd --state` says running
-	w       *ViciWriter
+	mu       sync.Mutex
+	log      []string          // "POST 241111111111", "GET 31/25", "api:add_user"
+	bodies   map[string]string // "POST 41" -> raw body of the last one
+	api      []url.Values      // API calls
+	cmds     []string          // ssh commands
+	scripts  []string          // bash -s stdin
+	reply    map[string]string
+	newAdded bool
+	refuse   map[string]string // "POST 241111111111" -> reply text
+	campRow  func() string     // `SELECT * FROM vicidial_campaigns` reply
+	fwUp     bool              // `firewall-cmd --state` says running
+	w        *ViciWriter
 }
 
 func hidden(n, v string) string { return `<input type="hidden" name="` + n + `" value="` + v + `">` }
@@ -1120,7 +1122,7 @@ const campRowOK = "campaign_id\tdial_statuses\thopper_level\tdial_timeout\nXCOM4
 
 func newViciLab(t *testing.T) *viciLab {
 	t.Helper()
-	l := &viciLab{bodies: map[string]string{}, refuse: map[string]string{}, fwUp: true, campRow: func() string { return campRowOK }}
+	l := &viciLab{bodies: map[string]string{}, refuse: map[string]string{}, reply: map[string]string{}, fwUp: true, campRow: func() string { return campRowOK }}
 	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		l.mu.Lock()
@@ -1142,6 +1144,11 @@ func newViciLab(t *testing.T) *viciLab {
 		}
 		l.log = append(l.log, key)
 		l.bodies[key] = string(b)
+		l.newAdded = l.newAdded || strings.Contains(string(b), "dial_status=NEW")
+		if m, ok := l.reply[key]; ok {
+			io.WriteString(rw, m)
+			return
+		}
 		if m, ok := l.refuse[key]; ok {
 			io.WriteString(rw, "<br>"+m+"\n<table>")
 			return
@@ -1193,6 +1200,13 @@ func viciReply(key string) string {
 		return page(form(hidden("ADD", "441111111111"), hidden("carrier_id", "XCOM42"), text("carrier_name", "XCOM42"),
 			`<textarea name="account_entry">[xorcom42]</textarea><textarea name="dialplan_entry">exten => old</textarea>`,
 			`<select name="active"><option value="Y">Y</option><option value="N" selected>N</option></select>`))
+	case "GET 11":
+		return page(form(hidden("ADD", "21"), text("park_ext", ""), text("campaign_id", ""), text("campaign_name", ""), text("campaign_description", ""),
+			text("user_group", "---ALL---"), text("active", "N"), text("allow_closers", "N"), text("hopper_level", "5"), text("local_call_time", "24hours")))
+	case "GET 42":
+		return "CUSTOM CAMPAIGN STATUS DELETED: XCOM42 - SINAG"
+	case "GET 65":
+		return "CAMPAIGN LEAD RECYCLE DELETED: XCOM42 - SINAG"
 	case "GET 31":
 		return page(
 			form(hidden("ADD", "41"), hidden("campaign_id", "XCOM42"), text("campaign_name", "XORCOM Patsy"), text("dial_prefix", "942"),
@@ -1255,7 +1269,7 @@ func TestViciWriterCreatesInOrder(t *testing.T) {
 	}
 	want := []string{
 		"POST 241111111111", "GET 341111111111", "POST 441111111111", // carrier, then active=Y
-		"POST 21", "GET 31", "POST 41", // campaign, then F-04's values
+		"GET 11", "POST 21", "GET 31", "POST 41", // campaign from the fetched add form, then F-04's values
 		"POST 22",
 		"POST 25", "GET 31/25", "POST 45",
 		"api:add_list", "api:update_list",
@@ -1277,7 +1291,11 @@ func TestViciWriterCreatesInOrder(t *testing.T) {
 			t.Errorf("campaign modify lacks %s: %s", f, l.bodies["POST 41"])
 		}
 	}
-	if b := l.bodies["POST 21111"]; !strings.Contains(b, "status=INACTIVE") || !strings.Contains(b, "user_start=94201") || !strings.Contains(b, "number_of_lines=3") || !strings.Contains(b, "conf_exten=8888428100") {
+	if b := l.bodies["POST 21"]; !strings.Contains(b, "hopper_level=5") || !strings.Contains(b, "allow_closers=N") || !strings.Contains(b, "campaign_id=XCOM42") ||
+		!strings.Contains(b, "active=Y") || !strings.HasSuffix(b, "SUBMIT=SUBMIT") {
+		t.Errorf("campaign add must re-post the fetched form with only F-04's fields set: %s", b)
+	}
+	if b := l.bodies["POST 21111"]; strings.Contains(b, "groups") || !strings.Contains(b, "status=INACTIVE") || !strings.Contains(b, "user_start=94201") || !strings.Contains(b, "number_of_lines=3") || !strings.Contains(b, "conf_exten=8888428100") {
 		t.Errorf("remote agent add: %s", b)
 	}
 	if b := l.bodies["POST 22"]; !strings.Contains(b, "status_id=SINAG") || !strings.Contains(b, "selectable=N") {
@@ -1453,5 +1471,86 @@ func TestViciNTPRemove(t *testing.T) {
 	}
 	if len(l.scripts) != 2 || !strings.Contains(l.scripts[1], `comment "f04-42" # handle`) || !strings.Contains(l.scripts[1], "nft delete rule inet firewalld filter_IN_public_allow handle") {
 		t.Errorf("the temporary nft rule must be deleted by its handle: %v", l.scripts)
+	}
+}
+
+func TestViciWriterDialStatuses(t *testing.T) {
+	vs, ps := installed42()
+	c := cfg42()
+	c.RingTime = 30
+	plan := mustPlan(t, vs, ps, c)
+	step := stepOf(plan, LkCampaign)
+	row := func(st string) string {
+		return "campaign_id\tdial_statuses\thopper_level\tdial_timeout\nXCOM42\t" + st + "\t1\t25\n"
+	}
+
+	// an extra status is removed, then the re-post that changes dial_statuses itself is caught by the guard
+	l := newViciLab(t)
+	l.campRow = func() string {
+		switch {
+		case l.bodies["POST 41"] != "":
+			return row(" NEW OTRO -")
+		case strings.Contains(strings.Join(l.log, " "), "GET 68"):
+			return row(" NEW -")
+		}
+		return row(" NEW SINAG -")
+	}
+	err := l.w.Step(context.Background(), plan, step)
+	if err == nil || !strings.Contains(err.Error(), viciGuardErr+"dial_statuses") {
+		t.Fatalf("err = %v", err)
+	}
+
+	// ADD=68 that leaves the status there fails
+	l = newViciLab(t)
+	l.campRow = func() string { return row(" NEW SINAG -") }
+	if err := l.w.Step(context.Background(), plan, step); err == nil || !strings.Contains(err.Error(), "SINAG") || l.bodies["POST 41"] != "" {
+		t.Fatalf("err = %v, posts %v", err, l.bodies)
+	}
+
+	// NEW missing is added back on the campaign form with dial_status=NEW + submit=ADD
+	l = newViciLab(t)
+	l.campRow = func() string {
+		if l.newAdded {
+			return row(" NEW -")
+		}
+		return row(" -")
+	}
+	if err := l.w.Step(context.Background(), plan, step); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(l.log, " "); got != "GET 31 POST 41 GET 31 POST 41" || !l.newAdded {
+		t.Errorf("log %s newAdded %v", got, l.newAdded)
+	}
+}
+
+func TestViciWriterDeleteNeedsConfirmation(t *testing.T) {
+	vs, ps := installed42()
+	plan, err := PlanUnlink(vs, ps, "42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, kind := range map[string]string{"GET 42": LkCampStatus, "GET 65": LkRecycle} {
+		l := newViciLab(t)
+		l.reply[key] = "<p>nothing</p>"
+		if err := l.w.Step(context.Background(), plan, stepOf(plan, kind)); err == nil || !strings.Contains(err.Error(), "no confirmó") {
+			t.Errorf("%s: err = %v", kind, err)
+		}
+	}
+}
+
+func TestViciWriterListChangeMovesCampaign(t *testing.T) {
+	l := newViciLab(t)
+	vs, ps := installed42()
+	vs.Lists[0].Campaign, vs.Lists[0].Active = "", false
+	plan := mustPlan(t, vs, ps, cfg42())
+	s := stepOf(plan, LkList)
+	if s.Action != ActChange {
+		t.Fatalf("plan: %+v", s)
+	}
+	if err := l.w.Step(context.Background(), plan, s); err != nil {
+		t.Fatal(err)
+	}
+	if q := l.api[0]; q.Get("function") != "update_list" || q.Get("campaign_id") != "XCOM42" || q.Get("active") != "Y" {
+		t.Errorf("update_list: %v", q)
 	}
 }

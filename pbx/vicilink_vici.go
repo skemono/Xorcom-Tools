@@ -76,11 +76,16 @@ func (w *ViciWriter) Step(ctx context.Context, plan LinkPlan, s LinkStep) error 
 			return w.deleteAt(ctx, [][2]string{{"ADD", "51"}, {"campaign_id", camp}},
 				[][2]string{{"ADD", "61"}, {"campaign_id", camp}, {"CoNfIrM", "YES"}}, "CAMPAIGN DELETION COMPLETED")
 		case act == ActCreate:
-			// a new campaign takes the Vici defaults (MANUAL, ONDEMAND, prefix 9...): the modify below sets F-04's
-			if err := w.post(ctx, []kv{{"ADD", "21"}, {"park_ext", ""}, {"campaign_id", camp}, {"campaign_name", objName(c.PBXName)},
-				{"campaign_description", ViciCarrierDesc}, {"user_group", "---ALL---"}, {"active", "Y"}, {"park_file_name", ""},
-				{"web_form_address", ""}, {"allow_closers", "Y"}, {"hopper_level", "1"}, {"auto_dial_level", "1"}, {"next_agent_call", "random"},
-				{"local_call_time", c.CallTime}, {"voicemail_ext", ""}, {"script_id", ""}, {"get_call_launch", "NONE"}, {"SUBMIT", "SUBMIT"}}, "CAMPAIGN ADDED"); err != nil {
+			// start from the add form so every default is the Vici's own; the modify below sets F-04's values
+			f, err := w.fetchForm(ctx, [][2]string{{"ADD", "11"}}, formIs(kv{"ADD", "21"}), "campaña nueva")
+			if err != nil {
+				return err
+			}
+			if err := setFields(f, []kv{{"campaign_id", camp}, {"campaign_name", objName(c.PBXName)}, {"campaign_description", ViciCarrierDesc},
+				{"active", "Y"}, {"local_call_time", c.CallTime}}); err != nil {
+				return err
+			}
+			if err := w.post(ctx, append(f, kv{"SUBMIT", "SUBMIT"}), "CAMPAIGN ADDED"); err != nil {
 				return err
 			}
 		}
@@ -89,7 +94,7 @@ func (w *ViciWriter) Step(ctx context.Context, plan LinkPlan, s LinkStep) error 
 	case LkCampStatus:
 		del := [][2]string{{"ADD", "42"}, {"campaign_id", camp}, {"status", statusSINAG}, {"stage", "delete"}}
 		if rm || act == ActChange {
-			if _, err := w.web.Get(ctx, del); err != nil { // no confirmation page; a changed status is re-added
+			if err := w.getOK(ctx, del, "CUSTOM CAMPAIGN STATUS DELETED"); err != nil { // no confirmation page; a changed status is re-added
 				return err
 			}
 			if rm {
@@ -104,8 +109,7 @@ func (w *ViciWriter) Step(ctx context.Context, plan LinkPlan, s LinkStep) error 
 	case LkRecycle:
 		switch {
 		case rm:
-			_, err := w.web.Get(ctx, [][2]string{{"ADD", "65"}, {"campaign_id", camp}, {"status", statusSINAG}})
-			return err
+			return w.getOK(ctx, [][2]string{{"ADD", "65"}, {"campaign_id", camp}, {"status", statusSINAG}}, "CAMPAIGN LEAD RECYCLE DELETED")
 		case act == ActCreate:
 			if err := w.post(ctx, []kv{{"ADD", "25"}, {"active", "N"}, {"campaign_id", camp}, {"status", statusSINAG + "-----" + statusSINAGName},
 				{"attempt_delay", strconv.Itoa(c.RecycleDelay)}, {"attempt_maximum", strconv.Itoa(c.RecycleMax)}, {"submit", "ADD"}}, "CAMPAIGN LEAD RECYCLE ADDED"); err != nil {
@@ -127,7 +131,7 @@ func (w *ViciWriter) Step(ctx context.Context, plan LinkPlan, s LinkStep) error 
 			}
 			return w.api.SetListActive(ctx, lid, true)
 		case act == ActChange:
-			return w.api.SetListActive(ctx, lid, true)
+			return w.api.SetList(ctx, lid, true, camp) // also moves the list into F-04's campaign
 		case act == ActDeactivate:
 			return w.api.SetListActive(ctx, lid, false)
 		}
@@ -198,6 +202,48 @@ func (w *ViciWriter) deleteAt(ctx context.Context, confirm, do [][2]string, ok s
 	return nil
 }
 
+// fetchForm loads a page and returns its form (matched by isForm) as the browser would post it.
+func (w *ViciWriter) fetchForm(ctx context.Context, query [][2]string, isForm func([][2]string) bool, what string) ([][2]string, error) {
+	page, err := w.web.Get(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	f, err := formFieldsWhere(page, func(_ string, f [][2]string) bool { return isForm(f) })
+	if err != nil {
+		return nil, fmt.Errorf("el ViciDial no devolvió el formulario de %s", what)
+	}
+	return f, nil
+}
+
+// setFields changes the value of fields the form already has; a missing one means the page is not what F-04 expects.
+func setFields(f [][2]string, set []kv) error {
+	for _, p := range set {
+		hit := false
+		for i := range f {
+			if f[i][0] == p[0] {
+				f[i][1], hit = p[1], true
+				break
+			}
+		}
+		if !hit {
+			return fmt.Errorf("el formulario del ViciDial no trae el campo %s", p[0])
+		}
+	}
+	return nil
+}
+
+// getOK runs a GET-driven action and demands its success sentence.
+func (w *ViciWriter) getOK(ctx context.Context, query [][2]string, ok string) error {
+	page, err := w.web.Get(ctx, query)
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(page, ok) {
+		return fmt.Errorf("el ViciDial no confirmó la operación («%s»)", ok)
+	}
+	return nil
+}
+
 // formIs matches the form that holds every given hidden/field pair; an empty value matches any value.
 func formIs(want ...kv) func([][2]string) bool {
 	return func(f [][2]string) bool {
@@ -216,7 +262,7 @@ func formIs(want ...kv) func([][2]string) bool {
 
 // modify is read-modify-write: it fetches the page, re-posts the form whole with only `set` changed, then
 // re-reads the object over SQL and fails if any other column changed.
-func (w *ViciWriter) modify(ctx context.Context, table, where string, query [][2]string, isForm func([][2]string) bool, set []kv, submit kv, ok string, extra ...string) error {
+func (w *ViciWriter) modify(ctx context.Context, table, where string, query [][2]string, isForm func([][2]string) bool, set []kv, submit kv, ok string) error {
 	page, err := w.web.Get(ctx, query)
 	if err != nil {
 		return err
@@ -225,17 +271,8 @@ func (w *ViciWriter) modify(ctx context.Context, table, where string, query [][2
 	if err != nil {
 		return fmt.Errorf("el ViciDial no devolvió el formulario de %s", table)
 	}
-	for _, p := range set {
-		hit := false
-		for i := range f {
-			if f[i][0] == p[0] {
-				f[i][1], hit = p[1], true
-				break
-			}
-		}
-		if !hit {
-			return fmt.Errorf("el formulario del ViciDial no trae el campo %s", p[0])
-		}
+	if err := setFields(f, set); err != nil {
+		return err
 	}
 	before, err := w.row(ctx, table, where)
 	if err != nil {
@@ -251,9 +288,6 @@ func (w *ViciWriter) modify(ctx context.Context, table, where string, query [][2
 	intended := map[string]bool{}
 	for _, p := range set {
 		intended[p[0]] = true
-	}
-	for _, e := range extra {
-		intended[e] = true
 	}
 	var changed []string
 	for k, v := range after {
@@ -307,18 +341,37 @@ func (w *ViciWriter) modifyCampaign(ctx context.Context, c LinkConfig) error {
 	if err != nil {
 		return err
 	}
-	extra := []string{}
+	has := map[string]bool{}
 	for _, st := range strings.Fields(cur["dial_statuses"]) {
+		has[st] = true
 		if st == "NEW" || st == "-" {
 			continue
 		}
 		if !reStatusID.MatchString(st) {
 			return fmt.Errorf("estado de marcación ilegible «%s»", st)
 		}
+		// the contract records no reply text for ADD=68: read dial_statuses back
 		if _, err := w.web.Get(ctx, [][2]string{{"ADD", "68"}, {"campaign_id", camp}, {"status", st}}); err != nil {
 			return err
 		}
-		extra = append(extra, "dial_statuses")
+		if err := w.expectDialStatus(ctx, where, st, false); err != nil {
+			return err
+		}
+	}
+	if !has["NEW"] { // the planner's target is " NEW -"
+		f, err := w.fetchForm(ctx, [][2]string{{"ADD", "31"}, {"campaign_id", camp}}, formIs(kv{"ADD", "41"}, kv{"campaign_name", ""}), "campaña")
+		if err != nil {
+			return err
+		}
+		if setFields(f, []kv{{"dial_status", "NEW"}}) != nil {
+			f = append(f, kv{"dial_status", "NEW"})
+		}
+		if _, err := w.web.Post(ctx, append(f, kv{"submit", "ADD"})); err != nil {
+			return err
+		}
+		if err := w.expectDialStatus(ctx, where, "NEW", true); err != nil {
+			return err
+		}
 	}
 	rec := "NEVER"
 	if c.Record {
@@ -328,7 +381,23 @@ func (w *ViciWriter) modifyCampaign(ctx context.Context, c LinkConfig) error {
 		formIs(kv{"ADD", "41"}, kv{"campaign_name", ""}),
 		[]kv{{"dial_method", "RATIO"}, {"auto_dial_level", "1"}, {"dial_prefix", "9" + c.Site}, {"omit_phone_code", "Y"},
 			{"local_call_time", c.CallTime}, {"dial_timeout", strconv.Itoa(c.RingTime)}, {"campaign_recording", rec}},
-		kv{"SUBMIT", "SUBMIT"}, "CAMPAIGN MODIFIED", extra...)
+		kv{"SUBMIT", "SUBMIT"}, "CAMPAIGN MODIFIED")
+}
+
+// expectDialStatus re-reads dial_statuses and errors unless st is (want) or is not (!want) in it.
+func (w *ViciWriter) expectDialStatus(ctx context.Context, where, st string, want bool) error {
+	r, err := w.row(ctx, "vicidial_campaigns", where)
+	if err != nil {
+		return err
+	}
+	in := false
+	for _, x := range strings.Fields(r["dial_statuses"]) {
+		in = in || x == st
+	}
+	if in != want {
+		return fmt.Errorf("el ViciDial no dejó el estado de marcación %s como se pidió", st)
+	}
+	return nil
 }
 
 var reStatusID = regexp.MustCompile(`^[A-Za-z0-9_]{1,6}$`)
@@ -349,7 +418,7 @@ func (w *ViciWriter) agent(ctx context.Context, c LinkConfig, s LinkStep) error 
 		}
 		// created INACTIVE: F-05 turns it on
 		return w.post(ctx, []kv{{"ADD", "21111"}, {"user_start", user}, {"number_of_lines", strconv.Itoa(c.Lines)}, {"server_ip", ip},
-			{"conf_exten", conf}, {"status", "INACTIVE"}, {"campaign_id", camp}, {"groups[]", "ADMIN"}, {"SUBMIT", "SUBMIT"}}, "REMOTE AGENTS ADDED")
+			{"conf_exten", conf}, {"status", "INACTIVE"}, {"campaign_id", camp}, {"SUBMIT", "SUBMIT"}}, "REMOTE AGENTS ADDED")
 	}
 	rows, err := ViciMySQL(ctx, w.v, w.sec, "SELECT remote_agent_id FROM vicidial_remote_agents WHERE user_start='"+user+"' AND campaign_id='"+camp+"';")
 	if err != nil {

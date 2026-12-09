@@ -171,11 +171,20 @@ func (a *ViciAPI) AddList(ctx context.Context, listID, name, campaign string) er
 }
 
 func (a *ViciAPI) SetListActive(ctx context.Context, listID string, active bool) error {
+	return a.SetList(ctx, listID, active, "")
+}
+
+// SetList is update_list: active, and the campaign too when one is given.
+func (a *ViciAPI) SetList(ctx context.Context, listID string, active bool, campaign string) error {
 	v := "N"
 	if active {
 		v = "Y"
 	}
-	_, err := a.Call(ctx, "update_list", [][2]string{{"list_id", listID}, {"active", v}})
+	p := [][2]string{{"list_id", listID}, {"active", v}}
+	if campaign != "" {
+		p = append(p, [2]string{"campaign_id", campaign})
+	}
+	_, err := a.Call(ctx, "update_list", p)
 	return err
 }
 
