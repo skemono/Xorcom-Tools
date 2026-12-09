@@ -1,0 +1,206 @@
+package pbx
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// queueAnswersOnEntry: a CompletePBX queue is assumed to answer the call on entry, which would defeat
+// "Si nadie contesta" (the lead would be billed as answered). Refusing queue+NoAnswer is the safe default
+// until the lab proves otherwise.
+const queueAnswersOnEntry = true
+
+// LinkConfig holds the F-04 settings: the link between a CompletePBX and a ViciDial server.
+type LinkConfig struct {
+	ViciID       string   `json:"viciId"`
+	Site         string   `json:"site"` // two-digit site code, 10-99
+	PBXVoiceIP   string   `json:"pbxVoiceIp"`
+	ViciVoiceIP  string   `json:"viciVoiceIp"`
+	Dest         string   `json:"dest"` // "ringgroup" | "queue"
+	Queue        string   `json:"queue"`
+	RingGroup    string   `json:"ringGroup"`
+	Members      []string `json:"members"`
+	RingTime     int      `json:"ringTime"`
+	MoH          bool     `json:"moh"`
+	NoAnswer     bool     `json:"noAnswer"` // mark unanswered transfers SINAG in Vici
+	Audio        string   `json:"audio"`    // played when nobody answers; needs NoAnswer
+	RecycleDelay int      `json:"recycleDelay"`
+	RecycleMax   int      `json:"recycleMax"`
+	AgentName    bool     `json:"agentName"` // agent sees "Cliente <number>"
+	Record       bool     `json:"record"`
+	Lines        int      `json:"lines"`
+	CallTime     string   `json:"callTime"`
+	Prefix       string   `json:"prefix"`
+	CosID        int      `json:"cosId"`
+	Fail2ban     bool     `json:"fail2ban"`
+	Firewall     bool     `json:"firewall"`
+	NTP          bool     `json:"ntp"`
+}
+
+func DefaultLinkConfig() LinkConfig {
+	return LinkConfig{
+		Dest: "ringgroup", RingGroup: "8100", RingTime: 25, NoAnswer: true,
+		RecycleDelay: 1800, RecycleMax: 3, AgentName: true, Lines: 1, CallTime: "9am-9pm", Prefix: "9", Fail2ban: true,
+	}
+}
+
+var (
+	reSite     = regexp.MustCompile(`^[1-9][0-9]$`)
+	reExt      = regexp.MustCompile(`^[0-9]{2,6}$`)
+	reRG       = regexp.MustCompile(`^[0-9]{3,6}$`)
+	reAudio    = regexp.MustCompile(`^[A-Za-z0-9_-]{1,50}$`)
+	reCallTime = regexp.MustCompile(`^[A-Za-z0-9_-]{1,10}$`)
+	rePrefix   = regexp.MustCompile(`^[0-9]{0,4}$`)
+)
+
+func isIPv4(s string) bool {
+	ip := net.ParseIP(s)
+	return ip != nil && ip.To4() != nil && !strings.Contains(s, ":")
+}
+
+// Validate checks every value that ends up in the dialplan, a shell command or the Vici database.
+// Messages are shown to the user.
+func (c LinkConfig) Validate() error {
+	in := func(v, lo, hi int) bool { return v >= lo && v <= hi }
+	switch {
+	case !reSite.MatchString(c.Site):
+		return errors.New("el código de sitio debe ser de dos dígitos, del 10 al 99")
+	case !isIPv4(c.PBXVoiceIP):
+		return errors.New("falta una IP de voz de la PBX válida (IPv4)")
+	case !isIPv4(c.ViciVoiceIP):
+		return errors.New("falta una IP de voz del ViciDial válida (IPv4)")
+	case c.PBXVoiceIP == c.ViciVoiceIP:
+		return errors.New("las IP de voz de la PBX y del ViciDial deben ser distintas")
+	case c.Dest != "ringgroup" && c.Dest != "queue":
+		return errors.New("el destino debe ser un grupo de timbrado o una cola")
+	case c.Dest == "ringgroup" && !reRG.MatchString(c.RingGroup):
+		return errors.New("el grupo de timbrado debe tener de 3 a 6 dígitos")
+	case c.Dest == "ringgroup" && len(c.Members) == 0:
+		return errors.New("el grupo de timbrado necesita miembros: agregue al menos una extensión")
+	case c.Dest == "queue" && !reExt.MatchString(c.Queue):
+		return errors.New("la cola debe tener de 2 a 6 dígitos")
+	case c.Dest == "queue" && c.NoAnswer && queueAnswersOnEntry:
+		return errors.New("la cola contesta al entrar: con «Si nadie contesta» use un grupo de timbrado")
+	case !in(c.RingTime, 10, 120):
+		return errors.New("el tiempo de timbre debe estar entre 10 y 120 segundos")
+	case c.MoH && c.NoAnswer:
+		return errors.New("con «Si nadie contesta» activo, mientras timbra debe sonar tono de llamada")
+	case c.Audio != "" && !reAudio.MatchString(c.Audio):
+		return errors.New("el audio solo admite letras sin tilde, números, _ y - (máx. 50)")
+	case c.Audio != "" && !c.NoAnswer:
+		return errors.New("el audio solo se usa con «Si nadie contesta»")
+	case !in(c.Lines, 1, 50):
+		return errors.New("las líneas deben estar entre 1 y 50")
+	case !in(c.RecycleDelay, 120, 43199) || !in(c.RecycleMax, 1, 10):
+		return errors.New("el reciclaje debe ser de 120 a 43 199 segundos y de 1 a 10 intentos")
+	case !reCallTime.MatchString(c.CallTime):
+		return errors.New("el horario de llamadas solo admite letras, números, _ y - (máx. 10)")
+	case !rePrefix.MatchString(c.Prefix):
+		return errors.New("el prefijo solo admite de 0 a 4 dígitos")
+	case c.CosID < 1:
+		return errors.New("falta la clase de servicio")
+	}
+	for _, m := range c.Members {
+		if !reExt.MatchString(m) {
+			return fmt.Errorf("el miembro «%s» debe tener de 2 a 6 dígitos", m)
+		}
+	}
+	return nil
+}
+
+// CarrierAccount renders the SIP account entry (sip_custom) of the Vici carrier. c must be valid.
+func CarrierAccount(c LinkConfig) string {
+	return "[xorcom" + c.Site + "]\ndisallow=all\nallow=ulaw\ntype=friend\nhost=" + c.PBXVoiceIP +
+		"\nport=5060\ninsecure=port,invite\nqualify=yes\nnat=no\ndirectmedia=no\ndtmfmode=rfc2833\ncontext=trunkinbound\n"
+}
+
+// CarrierDialplan renders the dialplan entry of the Vici carrier: the customer leg, the agent leg and the
+// optional helper extensions. c must be valid.
+func CarrierDialplan(c LinkConfig) string {
+	s, rt := c.Site, strconv.Itoa(c.RingTime)
+	const agi = "AGI(agi://127.0.0.1:4577/call_log)"
+	var b strings.Builder
+	l := func(ext, step, app string) { fmt.Fprintf(&b, "exten => %s,%s,%s\n", ext, step, app) }
+	cust, agent := "_"+c.Prefix+s+"X.", "_8888"+s+"X."
+	l(cust, "1", agi)
+	l(cust, "n", "Dial(SIP/xorcom"+s+"/"+c.Prefix+"${EXTEN:3},"+rt+",tTo)")
+	l(cust, "n", "Hangup()")
+	l(agent, "1", agi)
+	if c.NoAnswer {
+		l(agent, "n", "Set(CHANNEL(hangup_handler_push)=${CONTEXT},f04na"+s+",1)")
+	}
+	opts := "tTo"
+	if c.AgentName {
+		opts = "tTob(${CONTEXT}^f04cid" + s + "^1)"
+	}
+	l(agent, "n", "Dial(SIP/xorcom"+s+"/${EXTEN:6},"+rt+","+opts+")")
+	if c.Audio != "" {
+		l(agent, "n", `GotoIf($["${DIALSTATUS}"="ANSWER"]?done)`)
+		l(agent, "n", "Playback("+c.Audio+")")
+		l(agent, "n(done)", "Hangup()")
+	} else {
+		l(agent, "n", "Hangup()")
+	}
+	if c.AgentName {
+		l("f04cid"+s, "1", "Set(CALLERID(name)=Cliente ${CALLERID(num)})")
+		l("f04cid"+s, "n", "Return()")
+	}
+	if c.NoAnswer {
+		l("f04na"+s, "1", `GotoIf($["${DIALSTATUS}"="ANSWER"]?end)`)
+		l("f04na"+s, "n", `System(mysql asterisk -e "UPDATE vicidial_list SET status='SINAG' WHERE lead_id='${FILTER(0123456789,${CALLERID(name):-10})}' AND list_id=`+s+`001 AND status='XFER'")`)
+		l("f04na"+s, "n(end)", "Return()")
+	}
+	return b.String()
+}
+
+var (
+	reAccSite  = regexp.MustCompile(`(?m)^\[xorcom([0-9]{2})\]$`)
+	reAccHost  = regexp.MustCompile(`(?m)^host=(.+)$`)
+	reAgentDia = regexp.MustCompile(`(?m)^exten => _8888[0-9]{2}X\.,n,Dial\(.*,([0-9]+),tTo`)
+	reAudioPl  = regexp.MustCompile(`(?m)^exten => _8888[0-9]{2}X\.,n,Playback\((.+)\)$`)
+)
+
+func normalizeLines(s string) string {
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	for i, l := range lines {
+		lines[i] = strings.TrimRight(l, " \t")
+	}
+	return strings.TrimRight(strings.Join(lines, "\n"), "\n") + "\n"
+}
+
+// ParseCarrier reads the settings back from an installed carrier. It pulls the values out, regenerates both
+// texts and requires byte equality, so a hand-edited or foreign carrier gives false. Only Site, PBXVoiceIP,
+// Prefix, RingTime, AgentName, NoAnswer and Audio are recovered.
+func ParseCarrier(account, dialplan string) (LinkConfig, bool) {
+	account, dialplan = normalizeLines(account), normalizeLines(dialplan)
+	c := DefaultLinkConfig()
+	m1, m2, m3 := reAccSite.FindStringSubmatch(account), reAccHost.FindStringSubmatch(account), reAgentDia.FindStringSubmatch(dialplan)
+	if m1 == nil || m2 == nil || m3 == nil {
+		return LinkConfig{}, false
+	}
+	c.Site, c.PBXVoiceIP = m1[1], m2[1]
+	c.RingTime, _ = strconv.Atoi(m3[1])
+	first, _, _ := strings.Cut(dialplan, ",1,")
+	pre, ok := strings.CutPrefix(first, "exten => _")
+	if !ok || !strings.HasSuffix(pre, c.Site+"X.") {
+		return LinkConfig{}, false
+	}
+	c.Prefix = strings.TrimSuffix(pre, c.Site+"X.")
+	c.AgentName = strings.Contains(dialplan, "f04cid")
+	c.NoAnswer = strings.Contains(dialplan, "hangup_handler_push")
+	if m := reAudioPl.FindStringSubmatch(dialplan); m != nil {
+		c.Audio = m[1]
+	}
+	if !reSite.MatchString(c.Site) || !isIPv4(c.PBXVoiceIP) || !rePrefix.MatchString(c.Prefix) ||
+		c.RingTime < 10 || c.RingTime > 120 || (c.Audio != "" && !reAudio.MatchString(c.Audio)) {
+		return LinkConfig{}, false
+	}
+	if CarrierAccount(c) != account || CarrierDialplan(c) != dialplan {
+		return LinkConfig{}, false
+	}
+	return c, true
+}

@@ -1,0 +1,12 @@
+[xorcom42]
+disallow=all
+allow=ulaw
+type=friend
+host=10.0.0.2
+port=5060
+insecure=port,invite
+qualify=yes
+nat=no
+directmedia=no
+dtmfmode=rfc2833
+context=trunkinbound
