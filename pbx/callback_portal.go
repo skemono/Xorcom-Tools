@@ -452,28 +452,45 @@ func hasFieldValue(f [][2]string, name, val string) bool {
 // formFields returns what a browser's new FormData(form) would send for the form with id formID, in
 // document order: named controls that are not disabled, without unchecked checkboxes/radios, buttons and files.
 func formFields(doc, formID string) ([][2]string, error) {
+	f, err := formFieldsWhere(doc, func(id string, _ [][2]string) bool { return id == formID })
+	if err != nil {
+		return nil, fmt.Errorf("el portal no devolvió el formulario «%s»", formID)
+	}
+	return f, nil
+}
+
+// formFieldsWhere is formFields for the first form whose id and fields satisfy want (pages without form ids,
+// like the ViciDial admin, are told apart by their hidden fields).
+func formFieldsWhere(doc string, want func(id string, fields [][2]string) bool) ([][2]string, error) {
 	root, err := html.Parse(strings.NewReader(doc))
 	if err != nil {
 		return nil, err
 	}
-	var form *html.Node
+	var found [][2]string
+	var ok bool
 	var find func(*html.Node)
 	find = func(n *html.Node) {
-		if form != nil {
+		if ok {
 			return
 		}
-		if n.Type == html.ElementNode && n.Data == "form" && attr(n, "id") == formID {
-			form = n
-			return
+		if n.Type == html.ElementNode && n.Data == "form" {
+			if f := fieldsOf(n); want(attr(n, "id"), f) {
+				found, ok = f, true
+				return
+			}
 		}
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
 			find(c)
 		}
 	}
 	find(root)
-	if form == nil {
-		return nil, fmt.Errorf("el portal no devolvió el formulario «%s»", formID)
+	if !ok {
+		return nil, errors.New("no se encontró el formulario en la página")
 	}
+	return found, nil
+}
+
+func fieldsOf(form *html.Node) [][2]string {
 	var out [][2]string
 	var walk func(*html.Node)
 	walk = func(n *html.Node) {
@@ -509,7 +526,7 @@ func formFields(doc, formID string) ([][2]string, error) {
 		}
 	}
 	walk(form)
-	return out, nil
+	return out
 }
 
 func attr(n *html.Node, key string) string {

@@ -3,9 +3,16 @@ package pbx
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"reflect"
+	"regexp"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -1080,5 +1087,371 @@ func TestInstalledConfigMoHAnyClass(t *testing.T) {
 	ps.RingGroups[0].RingbackID = 2
 	if c, _ := InstalledConfig(vs, ps, "42"); !c.MoH {
 		t.Error("any music class is MoH")
+	}
+}
+
+// ---- Vici-side writes (Task 7) ----
+
+// viciLab is a Vici that answers per the admin contract: an httptest web/API and a fake SSH for SQL and scripts.
+type viciLab struct {
+	mu      sync.Mutex
+	log     []string          // "POST 241111111111", "GET 31/25", "api:add_user"
+	bodies  map[string]string // "POST 41" -> raw body of the last one
+	api     []url.Values      // API calls
+	cmds    []string          // ssh commands
+	scripts []string          // bash -s stdin
+	refuse  map[string]string // "POST 241111111111" -> reply text
+	campRow func() string     // `SELECT * FROM vicidial_campaigns` reply
+	fwUp    bool              // `firewall-cmd --state` says running
+	w       *ViciWriter
+}
+
+func hidden(n, v string) string { return `<input type="hidden" name="` + n + `" value="` + v + `">` }
+func text(n, v string) string   { return `<input type="text" name="` + n + `" value="` + v + `">` }
+
+func page(forms ...string) string {
+	return "<html><body>" + strings.Join(forms, "") + `<p>footer</p></body></html>`
+}
+func form(inner ...string) string {
+	return `<form method="POST">` + strings.Join(inner, "") + `<input type="submit" name="SUBMIT" value="SUBMIT"></form>`
+}
+
+const campRowOK = "campaign_id\tdial_statuses\thopper_level\tdial_timeout\nXCOM42\t NEW -\t1\t25\n"
+
+func newViciLab(t *testing.T) *viciLab {
+	t.Helper()
+	l := &viciLab{bodies: map[string]string{}, refuse: map[string]string{}, fwUp: true, campRow: func() string { return campRowOK }}
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, "non_agent_api.php") {
+			q, _ := url.ParseQuery(string(b))
+			l.api = append(l.api, q)
+			l.log = append(l.log, "api:"+q.Get("function"))
+			fmt.Fprintf(rw, "SUCCESS: %s OK\n", q.Get("function"))
+			return
+		}
+		q := r.URL.Query()
+		if r.Method == http.MethodPost {
+			q, _ = url.ParseQuery(string(b))
+		}
+		key := r.Method + " " + q.Get("ADD")
+		if s := q.Get("SUB"); s != "" {
+			key += "/" + s
+		}
+		l.log = append(l.log, key)
+		l.bodies[key] = string(b)
+		if m, ok := l.refuse[key]; ok {
+			io.WriteString(rw, "<br>"+m+"\n<table>")
+			return
+		}
+		io.WriteString(rw, viciReply(key))
+	}))
+	t.Cleanup(srv.Close)
+	addr, fp := fakeSSH(t, func(cmd string, in []byte) (string, string, int) {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.cmds = append(l.cmds, cmd)
+		switch {
+		case cmd == "bash -s":
+			l.scripts = append(l.scripts, string(in))
+		case strings.HasPrefix(cmd, "mysql"):
+			sql := string(in)
+			switch {
+			case strings.Contains(sql, "FROM servers"):
+				return "server_ip\n10.0.0.1\n", "", 0
+			case strings.Contains(sql, "user_start="):
+				return "remote_agent_id\n7\n", "", 0
+			case strings.Contains(sql, "FROM vicidial_remote_agents"):
+				return "remote_agent_id\tnumber_of_lines\tconf_exten\tstatus\n7\t1\t8888428100\tINACTIVE\n", "", 0
+			case strings.Contains(sql, "FROM vicidial_campaigns"):
+				return l.campRow(), "", 0
+			case strings.Contains(sql, "FROM vicidial_lead_recycle"):
+				return "recycle_id\tstatus\tactive\n1\tSINAG\tN\n", "", 0
+			case strings.Contains(sql, "FROM vicidial_server_carriers"):
+				return "carrier_id\tactive\nXCOM42\tN\n", "", 0
+			}
+			return "", "unexpected sql: " + sql, 1
+		case cmd == "timeout 5 firewall-cmd --state":
+			if !l.fwUp {
+				return "", "", 124
+			}
+			return "running\n", "", 0
+		}
+		return "", "", 0
+	})
+	v := viciProfileFor(t, srv.URL, sshProfile(t, addr, fp))
+	l.w = OpenViciWriter(v, ViciSecrets{Web: "s3cret", SSH: "pw"})
+	return l
+}
+
+// viciReply serves the contract's pages and success sentences.
+func viciReply(key string) string {
+	switch key {
+	case "GET 341111111111":
+		return page(form(hidden("ADD", "441111111111"), hidden("carrier_id", "XCOM42"), text("carrier_name", "XCOM42"),
+			`<textarea name="account_entry">[xorcom42]</textarea><textarea name="dialplan_entry">exten => old</textarea>`,
+			`<select name="active"><option value="Y">Y</option><option value="N" selected>N</option></select>`))
+	case "GET 31":
+		return page(
+			form(hidden("ADD", "41"), hidden("campaign_id", "XCOM42"), text("campaign_name", "XORCOM Patsy"), text("dial_prefix", "942"),
+				text("omit_phone_code", "Y"), text("local_call_time", "9am-9pm"), text("dial_timeout", "25"), text("campaign_recording", "NEVER"),
+				text("dial_method", "RATIO"), text("auto_dial_level", "1"), text("hopper_level", "1")),
+			form(hidden("ADD", "41"), hidden("stage", "list_activation"), hidden("campaign_id", "XCOM42")))
+	case "GET 31/25":
+		return page(form(hidden("ADD", "25"), hidden("campaign_id", "XCOM42")),
+			form(hidden("ADD", "45"), hidden("status", "SINAG"), hidden("campaign_id", "XCOM42"), text("attempt_delay", "1800"), text("attempt_maximum", "3"), hidden("active", "N")))
+	case "GET 31111":
+		return page(form(hidden("ADD", "41111"), hidden("DB", "0"), hidden("remote_agent_id", "7"), text("user_start", "94201"),
+			text("number_of_lines", "1"), text("conf_exten", "8888428100"), text("status", "INACTIVE")))
+	case "POST 241111111111":
+		return "CARRIER ADDED"
+	case "POST 441111111111":
+		return "CARRIER MODIFIED: XCOM42"
+	case "POST 21":
+		return "CAMPAIGN ADDED: XCOM42 x:"
+	case "POST 41":
+		return "CAMPAIGN MODIFIED: XCOM42 x:"
+	case "POST 22":
+		return "CAMPAIGN STATUS ADDED: XCOM42 - SINAG"
+	case "POST 25":
+		return "CAMPAIGN LEAD RECYCLE ADDED: 1"
+	case "POST 45":
+		return "CAMPAIGN LEAD MODIFIED: 1"
+	case "POST 21111":
+		return "REMOTE AGENTS ADDED: 94201"
+	case "POST 41111":
+		return "REMOTE AGENTS MODIFIED"
+	case "GET 61":
+		return "CAMPAIGN DELETION COMPLETED"
+	case "GET 61111":
+		return "REMOTE AGENT DELETION COMPLETED: 7"
+	case "GET 641111111111":
+		return "CARRIER DELETION COMPLETED: XCOM42"
+	}
+	return "ok"
+}
+
+func (l *viciLab) run(t *testing.T, plan LinkPlan) []LinkStep {
+	t.Helper()
+	return RunLink(context.Background(), plan, func(ctx context.Context, s LinkStep) error {
+		if s.Box != "vici" {
+			return nil
+		}
+		return l.w.Step(ctx, plan, s)
+	}, func(int) {})
+}
+
+func TestViciWriterCreatesInOrder(t *testing.T) {
+	l := newViciLab(t)
+	c := cfg42()
+	c.NTP = true
+	plan := mustPlan(t, viciEmpty(), pbxEmpty(), c)
+	for _, s := range l.run(t, plan) {
+		if s.Status != CbApplied {
+			t.Fatalf("%s: %s %s", s.Kind, s.Status, s.Error)
+		}
+	}
+	want := []string{
+		"POST 241111111111", "GET 341111111111", "POST 441111111111", // carrier, then active=Y
+		"POST 21", "GET 31", "POST 41", // campaign, then F-04's values
+		"POST 22",
+		"POST 25", "GET 31/25", "POST 45",
+		"api:add_list", "api:update_list",
+		"api:add_user", "api:add_user", "api:add_user", // Lines = 3
+		"POST 21111",
+	}
+	if strings.Join(l.log, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("requests:\n%s\nwant:\n%s", strings.Join(l.log, "\n"), strings.Join(want, "\n"))
+	}
+	add := l.bodies["POST 241111111111"]
+	if strings.Contains(add, "active=") || !strings.Contains(add, "server_ip=10.0.0.1") || !strings.Contains(add, "dialplan_entry="+url.QueryEscape(plan.Dialplan)) || !strings.Contains(add, "%0A") {
+		t.Errorf("carrier add body: %s", add)
+	}
+	if !strings.Contains(l.bodies["POST 441111111111"], "active=Y") || !strings.Contains(l.bodies["POST 45"], "active=Y") {
+		t.Errorf("carrier and recycle must be activated: %s | %s", l.bodies["POST 441111111111"], l.bodies["POST 45"])
+	}
+	for _, f := range []string{"dial_method=RATIO", "dial_prefix=942", "omit_phone_code=Y", "dial_timeout=25", "local_call_time=9am-9pm", "campaign_recording=NEVER"} {
+		if !strings.Contains(l.bodies["POST 41"], f) {
+			t.Errorf("campaign modify lacks %s: %s", f, l.bodies["POST 41"])
+		}
+	}
+	if b := l.bodies["POST 21111"]; !strings.Contains(b, "status=INACTIVE") || !strings.Contains(b, "user_start=94201") || !strings.Contains(b, "number_of_lines=3") || !strings.Contains(b, "conf_exten=8888428100") {
+		t.Errorf("remote agent add: %s", b)
+	}
+	if b := l.bodies["POST 22"]; !strings.Contains(b, "status_id=SINAG") || !strings.Contains(b, "selectable=N") {
+		t.Errorf("status add: %s", b)
+	}
+	seen := map[string]bool{}
+	for _, q := range l.api {
+		if q.Get("function") != "add_user" {
+			continue
+		}
+		p := q.Get("agent_pass")
+		if !regexp.MustCompile(`^[A-Za-z0-9]{16}$`).MatchString(p) || seen[p] || q.Get("agent_full_name") != "Remote agent XCOM42" {
+			t.Errorf("add_user: %v", q)
+		}
+		seen[p] = true
+	}
+	if len(l.scripts) != 1 || !strings.Contains(l.scripts[0], `allow %s\n' 42 10.0.0.2`) {
+		t.Errorf("the NTP step must run its script once: %v", l.scripts)
+	}
+}
+
+func TestViciWriterModifyKeepsForm(t *testing.T) {
+	l := newViciLab(t)
+	vs, ps := installed42()
+	c := cfg42()
+	c.RingTime = 30
+	plan := mustPlan(t, vs, ps, c)
+	s := stepOf(plan, LkCampaign)
+	if s.Action != ActChange {
+		t.Fatalf("plan: %+v", s)
+	}
+	if err := l.w.Step(context.Background(), plan, s); err != nil {
+		t.Fatal(err)
+	}
+	want := "ADD=41&campaign_id=XCOM42&campaign_name=XORCOM+Patsy&dial_prefix=942&omit_phone_code=Y&local_call_time=9am-9pm&dial_timeout=30&" +
+		"campaign_recording=NEVER&dial_method=RATIO&auto_dial_level=1&hopper_level=1&SUBMIT=SUBMIT"
+	if got := l.bodies["POST 41"]; got != want {
+		t.Errorf("the whole form must be re-posted, only dial_timeout changed:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestViciWriterModifyGuard(t *testing.T) {
+	l := newViciLab(t)
+	l.campRow = func() string { // once the form is posted, hopper_level shows changed too
+		if l.bodies["POST 41"] == "" {
+			return campRowOK
+		}
+		return strings.Replace(campRowOK, "\t1\t25", "\t5\t30", 1)
+	}
+	vs, ps := installed42()
+	c := cfg42()
+	c.RingTime = 30
+	plan := mustPlan(t, vs, ps, c)
+	err := l.w.Step(context.Background(), plan, stepOf(plan, LkCampaign))
+	if err == nil || !strings.Contains(err.Error(), "el ViciDial cambió campos que F-04 no pidió: hopper_level") || strings.Contains(err.Error(), "dial_timeout") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestViciWriterRefusal(t *testing.T) {
+	l := newViciLab(t)
+	l.refuse["POST 241111111111"] = "CARRIER NOT ADDED - there is already a carrier in the system with this ID"
+	plan := mustPlan(t, viciEmpty(), pbxEmpty(), cfg42())
+	out := l.run(t, plan)
+	if out[0].Status != CbFailed || !strings.Contains(out[0].Error, "CARRIER NOT ADDED - there is already a carrier in the system with this ID") {
+		t.Fatalf("first step: %+v", out[0])
+	}
+	for _, s := range out[1:] {
+		if s.Status != CbNotRun {
+			t.Errorf("%s ran after the refusal: %s", s.Kind, s.Status)
+		}
+	}
+	if len(l.log) != 1 || len(l.api) != 0 {
+		t.Errorf("nothing may run after the refusal: %v", l.log)
+	}
+}
+
+func TestViciWriterRemoveSteps(t *testing.T) {
+	l := newViciLab(t)
+	vs, ps := installed42()
+	plan, err := PlanUnlink(vs, ps, "42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range l.run(t, plan) {
+		if s.Status != CbApplied {
+			t.Fatalf("%s: %s %s", s.Kind, s.Status, s.Error)
+		}
+	}
+	got := strings.Join(l.log, " ")
+	for _, w := range []string{"GET 51111", "GET 61111", "api:update_user", "api:update_list", "GET 65", "GET 42", "GET 51", "GET 61", "GET 541111111111", "GET 641111111111"} {
+		if !strings.Contains(got+" ", w+" ") && !strings.Contains(got, w+" ") {
+			t.Errorf("missing %s in %s", w, got)
+		}
+	}
+	if strings.Contains(got+" ", "GET 611 ") || strings.Contains(got+" ", "GET 511 ") {
+		t.Errorf("a list must never be deleted: %s", got)
+	}
+	if n := strings.Count(got, "api:update_user"); n != 3 {
+		t.Errorf("delete users: %d", n)
+	}
+	for _, q := range l.api {
+		if q.Get("function") == "update_list" && q.Get("active") != "N" {
+			t.Errorf("quitar must deactivate the list: %v", q)
+		}
+	}
+}
+
+func TestViciNTPInstallScript(t *testing.T) {
+	l := newViciLab(t)
+	warn, err := ViciNTPInstall(context.Background(), l.w.v, l.w.sec, "42", "10.0.0.2")
+	if err != nil || warn != "" {
+		t.Fatalf("%q %v", warn, err)
+	}
+	sc := l.scripts[0]
+	for _, w := range []string{
+		"f=/etc/chrony.d/f04-42.conf", "# Utilidades XORCOM F-04, sitio %s\\nallow %s\\n' 42 10.0.0.2", "systemctl restart chronyd",
+		`bak="$x.bak-f04-42-$(date +%Y%m%d%H%M)"`, `cp -p "$x" "$bak"`,
+		`<rule family="ipv4"><source address="10.0.0.2"/><service name="ntp"/><accept/></rule> <!-- utilidades-xorcom f04-42 -->`,
+		`grep -qF -- '<!-- utilidades-xorcom f04-42 -->'`, "xmllint --noout", "python3 -c", "xml.dom.minidom", `cat "$bak" > "$x"`, "exit 1",
+	} {
+		if !strings.Contains(sc, w) {
+			t.Errorf("script lacks %q:\n%s", w, sc)
+		}
+	}
+	if strings.Index(sc, "xmllint") > strings.Index(sc, `cat "$bak" > "$x"`) || !strings.Contains(sc, `<\/zone>`) {
+		t.Errorf("validation must come before the restore branch:\n%s", sc)
+	}
+	// only fixed words, digits and the IP reach a command line
+	if got := strings.Join(l.cmds, "|"); got != "bash -s|timeout 5 firewall-cmd --state|firewall-cmd --reload" {
+		t.Errorf("commands: %s", got)
+	}
+}
+
+func TestViciNTPInstallFirewalldDown(t *testing.T) {
+	l := newViciLab(t)
+	l.fwUp = false
+	warn, err := ViciNTPInstall(context.Background(), l.w.v, l.w.sec, "42", "10.0.0.2")
+	if err != nil || warn != "firewalld no responde: se agregó una regla nft temporal; se pierde al reiniciar" {
+		t.Fatalf("%q %v", warn, err)
+	}
+	last := l.cmds[len(l.cmds)-1]
+	if last != `nft add rule inet firewalld filter_IN_public_allow ip saddr 10.0.0.2 udp dport 123 accept comment "f04-42"` {
+		t.Errorf("last command: %s", last)
+	}
+	for _, c := range l.cmds {
+		if strings.Contains(c, "--reload") {
+			t.Errorf("no reload while firewalld is down: %s", c)
+		}
+	}
+	if _, err := ViciNTPInstall(context.Background(), l.w.v, l.w.sec, "42", "10.0.0.2; rm"); err == nil {
+		t.Error("a bad IP must never reach the shell")
+	}
+}
+
+func TestViciNTPRemove(t *testing.T) {
+	l := newViciLab(t)
+	if warn, err := ViciNTPRemove(context.Background(), l.w.v, l.w.sec, "42", "10.0.0.2"); err != nil || warn != "" {
+		t.Fatalf("%q %v", warn, err)
+	}
+	sc := l.scripts[0]
+	for _, w := range []string{"rm -f /etc/chrony.d/f04-42.conf", "systemctl restart chronyd", "sed -i '/utilidades-xorcom f04-42 -->/d' \"$x\"", "xmllint --noout", `cat "$bak" > "$x"`} {
+		if !strings.Contains(sc, w) {
+			t.Errorf("script lacks %q:\n%s", w, sc)
+		}
+	}
+	if got := strings.Join(l.cmds, "|"); got != "bash -s|timeout 5 firewall-cmd --state|firewall-cmd --reload" {
+		t.Errorf("commands: %s", got)
+	}
+	l.fwUp, l.cmds, l.scripts = false, nil, nil
+	if _, err := ViciNTPRemove(context.Background(), l.w.v, l.w.sec, "42", "10.0.0.2"); err != nil {
+		t.Fatal(err)
+	}
+	if len(l.scripts) != 2 || !strings.Contains(l.scripts[1], `comment "f04-42" # handle`) || !strings.Contains(l.scripts[1], "nft delete rule inet firewalld filter_IN_public_allow handle") {
+		t.Errorf("the temporary nft rule must be deleted by its handle: %v", l.scripts)
 	}
 }

@@ -1,0 +1,467 @@
+package pbx
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ViciWriter runs the Vici-side steps of a LinkPlan: admin.php forms for carrier, campaign, status, recycle
+// rule and remote agent; the API for lists and users; SSH for the NTP files.
+type ViciWriter struct {
+	web *ViciWeb
+	api *ViciAPI
+	v   ViciProfile
+	sec ViciSecrets
+	// Warnings collects non-fatal notes of the steps run (the caller shows them with the result).
+	Warnings []string
+}
+
+func OpenViciWriter(v ViciProfile, sec ViciSecrets) *ViciWriter {
+	return &ViciWriter{web: NewViciWeb(v.WebBase(), v.Web.User, sec.Web), api: NewViciAPI(v.WebBase(), v.Web.User, sec.Web), v: v, sec: sec}
+}
+
+type kv = [2]string
+
+const (
+	statusSINAG     = "SINAG"
+	statusSINAGName = "Sin agente"
+	viciGuardErr    = "el ViciDial cambió campos que F-04 no pidió: "
+)
+
+// guardIgnore are columns the ViciDial itself stamps on every modify.
+var guardIgnore = map[string]bool{"campaign_changedate": true, "campaign_stats_refresh": true, "campaign_logindate": true, "campaign_calldate": true}
+
+// Step runs one Box == "vici" step.
+func (w *ViciWriter) Step(ctx context.Context, plan LinkPlan, s LinkStep) error {
+	c := plan.Config
+	if !reSite.MatchString(c.Site) {
+		return errors.New("el código de sitio debe ser de dos dígitos, del 10 al 99")
+	}
+	site, camp := c.Site, campID(c.Site)
+	rm, act := s.Action == ActRemove, s.Action
+	switch s.Kind {
+	case LkCarrier:
+		switch {
+		case rm:
+			return w.deleteAt(ctx, [][2]string{{"ADD", "541111111111"}, {"carrier_id", camp}, {"carrier_name", camp}},
+				[][2]string{{"ADD", "641111111111"}, {"carrier_id", camp}, {"CoNfIrM", "YES"}}, "CARRIER DELETION COMPLETED")
+		case plan.Dialplan == "" || plan.Account == "":
+			return errors.New("el plan no trae el texto del carrier")
+		case act == ActCreate:
+			ip, err := w.serverIP(ctx)
+			if err != nil {
+				return err
+			}
+			if err := w.post(ctx, []kv{{"ADD", "241111111111"}, {"carrier_id", camp}, {"carrier_name", camp}, {"carrier_description", ViciCarrierDesc},
+				{"user_group", "---ALL---"}, {"registration_string", ""}, {"template_id", "--NONE--"}, {"account_entry", plan.Account},
+				{"protocol", "SIP"}, {"globals_string", ""}, {"dialplan_entry", plan.Dialplan}, {"server_ip", ip}, {"submit", "SUBMIT"}}, "CARRIER ADDED"); err != nil {
+				return err
+			}
+			// the add form has no `active`: the carrier is born inactive
+			return w.modifyCarrier(ctx, camp, []kv{{"active", "Y"}})
+		default:
+			return w.modifyCarrier(ctx, camp, []kv{{"account_entry", plan.Account}, {"dialplan_entry", plan.Dialplan}, {"active", "Y"}})
+		}
+
+	case LkCampaign:
+		switch {
+		case rm:
+			return w.deleteAt(ctx, [][2]string{{"ADD", "51"}, {"campaign_id", camp}},
+				[][2]string{{"ADD", "61"}, {"campaign_id", camp}, {"CoNfIrM", "YES"}}, "CAMPAIGN DELETION COMPLETED")
+		case act == ActCreate:
+			// a new campaign takes the Vici defaults (MANUAL, ONDEMAND, prefix 9...): the modify below sets F-04's
+			if err := w.post(ctx, []kv{{"ADD", "21"}, {"park_ext", ""}, {"campaign_id", camp}, {"campaign_name", objName(c.PBXName)},
+				{"campaign_description", ViciCarrierDesc}, {"user_group", "---ALL---"}, {"active", "Y"}, {"park_file_name", ""},
+				{"web_form_address", ""}, {"allow_closers", "Y"}, {"hopper_level", "1"}, {"auto_dial_level", "1"}, {"next_agent_call", "random"},
+				{"local_call_time", c.CallTime}, {"voicemail_ext", ""}, {"script_id", ""}, {"get_call_launch", "NONE"}, {"SUBMIT", "SUBMIT"}}, "CAMPAIGN ADDED"); err != nil {
+				return err
+			}
+		}
+		return w.modifyCampaign(ctx, c)
+
+	case LkCampStatus:
+		del := [][2]string{{"ADD", "42"}, {"campaign_id", camp}, {"status", statusSINAG}, {"stage", "delete"}}
+		if rm || act == ActChange {
+			if _, err := w.web.Get(ctx, del); err != nil { // no confirmation page; a changed status is re-added
+				return err
+			}
+			if rm {
+				return nil
+			}
+		}
+		return w.post(ctx, []kv{{"ADD", "22"}, {"campaign_id", camp}, {"status_id", statusSINAG}, {"status_name", statusSINAGName},
+			{"selectable", "N"}, {"human_answered", "N"}, {"sale", "N"}, {"dnc", "N"}, {"customer_contact", "N"},
+			{"not_interested", "N"}, {"unworkable", "N"}, {"scheduled_callbacks", "N"}, {"completed", "N"}, {"answering_machine", "N"},
+			{"category", ""}, {"submit", "ADD"}}, "CAMPAIGN STATUS ADDED")
+
+	case LkRecycle:
+		switch {
+		case rm:
+			_, err := w.web.Get(ctx, [][2]string{{"ADD", "65"}, {"campaign_id", camp}, {"status", statusSINAG}})
+			return err
+		case act == ActCreate:
+			if err := w.post(ctx, []kv{{"ADD", "25"}, {"active", "N"}, {"campaign_id", camp}, {"status", statusSINAG + "-----" + statusSINAGName},
+				{"attempt_delay", strconv.Itoa(c.RecycleDelay)}, {"attempt_maximum", strconv.Itoa(c.RecycleMax)}, {"submit", "ADD"}}, "CAMPAIGN LEAD RECYCLE ADDED"); err != nil {
+				return err
+			}
+		}
+		// the rule is added inactive; the plan wants it active
+		return w.modify(ctx, "vicidial_lead_recycle", "campaign_id='"+camp+"' AND status='"+statusSINAG+"'",
+			[][2]string{{"ADD", "31"}, {"SUB", "25"}, {"campaign_id", camp}}, formIs(kv{"ADD", "45"}, kv{"status", statusSINAG}),
+			[]kv{{"attempt_delay", strconv.Itoa(c.RecycleDelay)}, {"attempt_maximum", strconv.Itoa(c.RecycleMax)}, {"active", "Y"}},
+			kv{"submit", "MODIFY"}, "CAMPAIGN LEAD MODIFIED")
+
+	case LkList:
+		lid := listID(site)
+		switch {
+		case act == ActCreate:
+			if err := w.api.AddList(ctx, lid, objName(c.PBXName), camp); err != nil {
+				return err
+			}
+			return w.api.SetListActive(ctx, lid, true)
+		case act == ActChange:
+			return w.api.SetListActive(ctx, lid, true)
+		case act == ActDeactivate:
+			return w.api.SetListActive(ctx, lid, false)
+		}
+		return errors.New("una lista nunca se borra: borrarla borra sus leads") // Quitar keeps the list, inactive
+
+	case LkUsers:
+		for _, u := range plan.AddUsers {
+			if err := w.api.AddUser(ctx, u, userPassword(), userFullName(site)); err != nil {
+				return err
+			}
+		}
+		for _, u := range plan.DelUsers {
+			if err := w.api.DeleteUser(ctx, u); err != nil {
+				return err
+			}
+		}
+		return nil
+
+	case LkAgent:
+		return w.agent(ctx, c, s)
+
+	case LkViciNTP:
+		if rm {
+			warn, err := ViciNTPRemove(ctx, w.v, w.sec, site, c.PBXVoiceIP)
+			w.warn(warn)
+			return err
+		}
+		warn, err := ViciNTPInstall(ctx, w.v, w.sec, site, c.PBXVoiceIP)
+		w.warn(warn)
+		return err
+	}
+	return fmt.Errorf("paso desconocido del ViciDial: %s", s.Kind)
+}
+
+func (w *ViciWriter) warn(s string) {
+	if s != "" {
+		w.Warnings = append(w.Warnings, s)
+	}
+}
+
+// userPassword is a throwaway: the agent users never log in, so nobody ever needs it.
+func userPassword() string { return rand.Text()[:16] }
+
+// post sends a form and demands the success sentence in the reply (refusals are caught by ViciWeb).
+func (w *ViciWriter) post(ctx context.Context, f []kv, ok string) error {
+	page, err := w.web.Post(ctx, f)
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(page, ok) {
+		return fmt.Errorf("el ViciDial no confirmó la operación («%s»)", ok)
+	}
+	return nil
+}
+
+// deleteAt loads the confirmation page, then the confirming URL.
+func (w *ViciWriter) deleteAt(ctx context.Context, confirm, do [][2]string, ok string) error {
+	if _, err := w.web.Get(ctx, confirm); err != nil {
+		return err
+	}
+	page, err := w.web.Get(ctx, do)
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(page, ok) {
+		return fmt.Errorf("el ViciDial no confirmó el borrado («%s»)", ok)
+	}
+	return nil
+}
+
+// formIs matches the form that holds every given hidden/field pair; an empty value matches any value.
+func formIs(want ...kv) func([][2]string) bool {
+	return func(f [][2]string) bool {
+		for _, w := range want {
+			found := false
+			for _, p := range f {
+				found = found || (p[0] == w[0] && (w[1] == "" || p[1] == w[1]))
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+// modify is read-modify-write: it fetches the page, re-posts the form whole with only `set` changed, then
+// re-reads the object over SQL and fails if any other column changed.
+func (w *ViciWriter) modify(ctx context.Context, table, where string, query [][2]string, isForm func([][2]string) bool, set []kv, submit kv, ok string, extra ...string) error {
+	page, err := w.web.Get(ctx, query)
+	if err != nil {
+		return err
+	}
+	f, err := formFieldsWhere(page, func(_ string, f [][2]string) bool { return isForm(f) })
+	if err != nil {
+		return fmt.Errorf("el ViciDial no devolvió el formulario de %s", table)
+	}
+	for _, p := range set {
+		hit := false
+		for i := range f {
+			if f[i][0] == p[0] {
+				f[i][1], hit = p[1], true
+				break
+			}
+		}
+		if !hit {
+			return fmt.Errorf("el formulario del ViciDial no trae el campo %s", p[0])
+		}
+	}
+	before, err := w.row(ctx, table, where)
+	if err != nil {
+		return err
+	}
+	if err := w.post(ctx, append(f, submit), ok); err != nil {
+		return err
+	}
+	after, err := w.row(ctx, table, where)
+	if err != nil {
+		return err
+	}
+	intended := map[string]bool{}
+	for _, p := range set {
+		intended[p[0]] = true
+	}
+	for _, e := range extra {
+		intended[e] = true
+	}
+	var changed []string
+	for k, v := range after {
+		if b := before[k]; !intended[k] && !guardIgnore[k] && v != b && !(isNull(v) && isNull(b)) {
+			changed = append(changed, k)
+		}
+	}
+	if len(changed) > 0 {
+		sort.Strings(changed)
+		return errors.New(viciGuardErr + strings.Join(changed, ", "))
+	}
+	return nil
+}
+
+func isNull(s string) bool { return s == "" || s == "NULL" }
+
+// row reads the one row of table that where picks; where is built from validated keys only.
+func (w *ViciWriter) row(ctx context.Context, table, where string) (map[string]string, error) {
+	rows, err := ViciMySQL(ctx, w.v, w.sec, "SELECT * FROM "+table+" WHERE "+where+";")
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) != 1 {
+		return nil, fmt.Errorf("no se encontró el objeto en %s del ViciDial", table)
+	}
+	return rows[0], nil
+}
+
+func (w *ViciWriter) serverIP(ctx context.Context) (string, error) {
+	rows, err := ViciMySQL(ctx, w.v, w.sec, "SELECT server_ip FROM servers;")
+	if err != nil {
+		return "", err
+	}
+	if len(rows) != 1 || !isIPv4(rows[0]["server_ip"]) {
+		return "", errors.New("no se pudo determinar la IP del servidor ViciDial")
+	}
+	return rows[0]["server_ip"], nil
+}
+
+func (w *ViciWriter) modifyCarrier(ctx context.Context, camp string, set []kv) error {
+	return w.modify(ctx, "vicidial_server_carriers", "carrier_id='"+camp+"'",
+		[][2]string{{"ADD", "341111111111"}, {"carrier_id", camp}}, formIs(kv{"ADD", "441111111111"}), set, kv{"submit", "SUBMIT"}, "CARRIER MODIFIED")
+}
+
+// modifyCampaign sets F-04's values on the campaign (a new one has the Vici defaults) and drops dial
+// statuses beyond NEW, which the plan does not want.
+func (w *ViciWriter) modifyCampaign(ctx context.Context, c LinkConfig) error {
+	camp := campID(c.Site)
+	where := "campaign_id='" + camp + "'"
+	cur, err := w.row(ctx, "vicidial_campaigns", where)
+	if err != nil {
+		return err
+	}
+	extra := []string{}
+	for _, st := range strings.Fields(cur["dial_statuses"]) {
+		if st == "NEW" || st == "-" {
+			continue
+		}
+		if !reStatusID.MatchString(st) {
+			return fmt.Errorf("estado de marcación ilegible «%s»", st)
+		}
+		if _, err := w.web.Get(ctx, [][2]string{{"ADD", "68"}, {"campaign_id", camp}, {"status", st}}); err != nil {
+			return err
+		}
+		extra = append(extra, "dial_statuses")
+	}
+	rec := "NEVER"
+	if c.Record {
+		rec = "ALLCALLS"
+	}
+	return w.modify(ctx, "vicidial_campaigns", where, [][2]string{{"ADD", "31"}, {"campaign_id", camp}},
+		formIs(kv{"ADD", "41"}, kv{"campaign_name", ""}),
+		[]kv{{"dial_method", "RATIO"}, {"auto_dial_level", "1"}, {"dial_prefix", "9" + c.Site}, {"omit_phone_code", "Y"},
+			{"local_call_time", c.CallTime}, {"dial_timeout", strconv.Itoa(c.RingTime)}, {"campaign_recording", rec}},
+		kv{"SUBMIT", "SUBMIT"}, "CAMPAIGN MODIFIED", extra...)
+}
+
+var reStatusID = regexp.MustCompile(`^[A-Za-z0-9_]{1,6}$`)
+
+func (w *ViciWriter) agent(ctx context.Context, c LinkConfig, s LinkStep) error {
+	site, camp, user := c.Site, campID(c.Site), userID(c.Site, 1)
+	conf := "8888" + site + c.RingGroup
+	if c.Dest == "queue" {
+		conf = "8888" + site + c.Queue
+	}
+	if !reDigits.MatchString(conf) {
+		return errors.New("el destino del remote agent no es válido")
+	}
+	if s.Action == ActCreate {
+		ip, err := w.serverIP(ctx)
+		if err != nil {
+			return err
+		}
+		// created INACTIVE: F-05 turns it on
+		return w.post(ctx, []kv{{"ADD", "21111"}, {"user_start", user}, {"number_of_lines", strconv.Itoa(c.Lines)}, {"server_ip", ip},
+			{"conf_exten", conf}, {"status", "INACTIVE"}, {"campaign_id", camp}, {"groups[]", "ADMIN"}, {"SUBMIT", "SUBMIT"}}, "REMOTE AGENTS ADDED")
+	}
+	rows, err := ViciMySQL(ctx, w.v, w.sec, "SELECT remote_agent_id FROM vicidial_remote_agents WHERE user_start='"+user+"' AND campaign_id='"+camp+"';")
+	if err != nil {
+		return err
+	}
+	if len(rows) != 1 || !reDigits.MatchString(rows[0]["remote_agent_id"]) {
+		if s.Action == ActRemove && len(rows) == 0 {
+			return nil
+		}
+		return fmt.Errorf("no se encontró el remote agent %s del ViciDial", user)
+	}
+	id := rows[0]["remote_agent_id"]
+	if s.Action == ActRemove {
+		return w.deleteAt(ctx, [][2]string{{"ADD", "51111"}, {"remote_agent_id", id}},
+			[][2]string{{"ADD", "61111"}, {"remote_agent_id", id}, {"CoNfIrM", "YES"}}, "REMOTE AGENT DELETION COMPLETED")
+	}
+	// lines and conf_exten change only through this form: the API cannot change conf_exten
+	return w.modify(ctx, "vicidial_remote_agents", "remote_agent_id="+id, [][2]string{{"ADD", "31111"}, {"remote_agent_id", id}},
+		formIs(kv{"ADD", "41111"}, kv{"remote_agent_id", id}),
+		[]kv{{"number_of_lines", strconv.Itoa(c.Lines)}, {"conf_exten", conf}}, kv{"SUBMIT", "SUBMIT"}, "REMOTE AGENTS MODIFIED")
+}
+
+// ---- NTP (Vici side) ----
+
+const viciPublicXML = "/etc/firewalld/zones/public.xml"
+
+// viciXMLEdit backs up public.xml, runs edit, validates the result and restores the backup when it is not
+// valid XML. site is two digits and the script gets no other input.
+func viciXMLEdit(site, edit string) string {
+	return `x=` + viciPublicXML + `
+bak="$x.bak-f04-` + site + `-$(date +%Y%m%d%H%M)"
+cp -p "$x" "$bak" || exit 1
+` + edit + `
+if ! { xmllint --noout "$x" 2>/dev/null || python3 -c "import xml.dom.minidom,sys; xml.dom.minidom.parse(sys.argv[1])" "$x" 2>/dev/null; }; then
+  cat "$bak" > "$x"
+  echo "public.xml quedó inválido: se restauró la copia $bak" >&2
+  exit 1
+fi
+`
+}
+
+func viciRuleTag(site string) string { return "<!-- utilidades-xorcom f04-" + site + " -->" }
+
+func viciNTPCheck(site, ip string) error {
+	if !reSite.MatchString(site) || !isIPv4(ip) {
+		return errors.New("sitio o IP inválidos para la hora del ViciDial")
+	}
+	return nil
+}
+
+func (w *ViciWriter) ssh(ctx context.Context, cmd string) (string, error) {
+	return SSHRun(ctx, w.v.SSHTarget(), w.sec.SSH, w.sec.SSHKey, cmd)
+}
+
+// ViciNTPInstall lets the PBX ask the Vici for the time: a chrony allow line and a firewalld rule.
+func ViciNTPInstall(ctx context.Context, v ViciProfile, sec ViciSecrets, site, pbxIP string) (string, error) {
+	if err := viciNTPCheck(site, pbxIP); err != nil {
+		return "", err
+	}
+	w := &ViciWriter{v: v, sec: sec}
+	line := `  <rule family="ipv4"><source address="` + pbxIP + `"/><service name="ntp"/><accept/></rule> ` + viciRuleTag(site)
+	script := `f=` + viciChronyDir + `/f04-` + site + `.conf
+printf '# Utilidades XORCOM F-04, sitio %s\nallow %s\n' ` + site + ` ` + pbxIP + ` > "$f" || exit 1
+systemctl restart chronyd || exit 1
+` + viciXMLEdit(site, `if ! grep -qF -- '`+viciRuleTag(site)+`' "$x"; then
+  awk -v l='`+line+`' '/<\/zone>/ && !d { print l; d=1 } { print }' "$x" > "$x.new" && cat "$x.new" > "$x"; rm -f "$x.new"
+fi`)
+	if _, err := SSHExec(ctx, v.SSHTarget(), sec.SSH, sec.SSHKey, "bash -s", strings.NewReader(script)); err != nil {
+		return "", fmt.Errorf("no se pudo configurar la hora en el ViciDial: %w", err)
+	}
+	if w.firewalldUp(ctx) {
+		if _, err := w.ssh(ctx, "firewall-cmd --reload"); err != nil {
+			return "", fmt.Errorf("no se pudo recargar el firewall del ViciDial: %w", err)
+		}
+		return "", nil
+	}
+	if _, err := w.ssh(ctx, `nft add rule inet firewalld filter_IN_public_allow ip saddr `+pbxIP+` udp dport 123 accept comment "f04-`+site+`"`); err != nil {
+		return "", fmt.Errorf("no se pudo abrir el puerto de hora en el ViciDial: %w", err)
+	}
+	return "firewalld no responde: se agregó una regla nft temporal; se pierde al reiniciar", nil
+}
+
+// ViciNTPRemove undoes ViciNTPInstall. pbxIP may be empty (it is not needed to find F-04's lines).
+func ViciNTPRemove(ctx context.Context, v ViciProfile, sec ViciSecrets, site, pbxIP string) (string, error) {
+	if !reSite.MatchString(site) || (pbxIP != "" && !isIPv4(pbxIP)) {
+		return "", errors.New("sitio o IP inválidos para la hora del ViciDial")
+	}
+	w := &ViciWriter{v: v, sec: sec}
+	script := `rm -f ` + viciChronyDir + `/f04-` + site + `.conf
+systemctl restart chronyd || exit 1
+` + viciXMLEdit(site, `sed -i '/utilidades-xorcom f04-`+site+` -->/d' "$x"`)
+	if _, err := SSHExec(ctx, v.SSHTarget(), sec.SSH, sec.SSHKey, "bash -s", strings.NewReader(script)); err != nil {
+		return "", fmt.Errorf("no se pudo quitar la hora del ViciDial: %w", err)
+	}
+	if w.firewalldUp(ctx) {
+		if _, err := w.ssh(ctx, "firewall-cmd --reload"); err != nil {
+			return "", fmt.Errorf("no se pudo recargar el firewall del ViciDial: %w", err)
+		}
+		return "", nil
+	}
+	// firewalld is down: the rule, if any, is a temporary nft one; delete it by its handle
+	del := `for h in $(nft -a list chain inet firewalld filter_IN_public_allow 2>/dev/null | sed -n 's/.*comment "f04-` + site + `" # handle \([0-9][0-9]*\)$/\1/p'); do nft delete rule inet firewalld filter_IN_public_allow handle $h; done`
+	if _, err := SSHExec(ctx, v.SSHTarget(), sec.SSH, sec.SSHKey, "bash -s", strings.NewReader(del+"\n")); err != nil {
+		return "", fmt.Errorf("no se pudo quitar la regla temporal del ViciDial: %w", err)
+	}
+	return "", nil
+}
+
+// firewalldUp is `firewall-cmd --state` answering "running" within 5 s; anything else counts as down.
+func (w *ViciWriter) firewalldUp(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	out, err := w.ssh(ctx, "timeout 5 firewall-cmd --state")
+	return err == nil && strings.TrimSpace(out) == "running"
+}
