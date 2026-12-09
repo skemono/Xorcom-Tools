@@ -128,7 +128,7 @@ func TestViciAPIRemoteAgentAndUsers(t *testing.T) {
 }
 
 func TestViciAPIHopper(t *testing.T) {
-	srv, got := viciServer(t, 200, viciOK("hopper_id\tlead_id\tphone_number\tstatus\tpriority\n1\t8\t55551234\tNEW\t0\n2\t9\t55555678\tNEW\t50\n"))
+	srv, got := viciServer(t, 200, viciOK("hopper_order\tpriority\tlead_id\tlist_id\tphone_number\tphone_code\tstate\tstatus\tcount\n0\t0\t8\t42001\t55551234\t502\tGT\tNEW\t0\n1\t50\t9\t42001\t55555678\t502\tGT\tNEW\t0\n"))
 	rows, err := NewViciAPI(srv.URL+"/vicidial", "api", "s3cret").Hopper(context.Background(), "XCOM42")
 	if err != nil {
 		t.Fatal(err)
@@ -559,5 +559,53 @@ func TestViciFirewallToolMissing(t *testing.T) {
 	s := viciStateScript(ViciAsk{})
 	if !strings.Contains(s, `if [ $rc -eq 127 ]; then echo "not running"; elif`) {
 		t.Error("exit 127 must read as not running")
+	}
+}
+
+func TestViciAPIHopperEmpty(t *testing.T) {
+	srv, _ := viciServer(t, 200, viciOK("ERROR: hopper_list THERE ARE NO LEADS IN THE HOPPER FOR THIS CAMPAIGN: api|XCOM42"))
+	rows, err := NewViciAPI(srv.URL+"/vicidial", "api", "s3cret").Hopper(context.Background(), "XCOM42")
+	if err != nil || rows == nil || len(rows) != 0 {
+		t.Fatalf("rows = %#v, err = %v", rows, err)
+	}
+}
+
+func TestViciAPIAddUserHidesAgentPassword(t *testing.T) {
+	srv, _ := viciServer(t, 200, viciOK("ERROR: add_user USER ALREADY EXISTS: |api|94201|Zq9xpass"))
+	err := NewViciAPI(srv.URL+"/vicidial", "api", "s3cret").AddUser(context.Background(), "94201", "Zq9xpass", "Remote agent XCOM42")
+	if err == nil || strings.Contains(err.Error(), "Zq9xpass") || !strings.Contains(err.Error(), "ALREADY EXISTS") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestViciAPIRemoteAgentAlreadyInStatus(t *testing.T) {
+	srv, _ := viciServer(t, 200, viciOK("NOTICE: update_remote_agent REMOTE AGENT IS ALREADY ACTIVE: |api|94201\nERROR: update_remote_agent NO UPDATES DEFINED: |api|"))
+	if err := NewViciAPI(srv.URL+"/vicidial", "api", "s3cret").SetRemoteAgent(context.Background(), "94201", true); err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	srv2, _ := viciServer(t, 200, viciOK("ERROR: update_remote_agent REMOTE AGENT DOES NOT EXIST: |api|"))
+	if err := NewViciAPI(srv2.URL+"/vicidial", "api", "s3cret").SetRemoteAgent(context.Background(), "94201", true); err == nil {
+		t.Fatal("a real error must stay an error")
+	}
+}
+
+func TestViciAPIListParams(t *testing.T) {
+	srv, got := viciServer(t, 200, viciOK("SUCCESS: ok"))
+	a := NewViciAPI(srv.URL+"/vicidial", "api", "s3cret")
+	ctx := context.Background()
+	_ = a.AddList(ctx, "42001", "Lista XCOM42", "XCOM42")
+	_ = a.SetListActive(ctx, "42001", true)
+	_ = a.SetListActive(ctx, "42001", false)
+	want := []map[string]string{
+		{"function": "add_list", "list_id": "42001", "list_name": "Lista XCOM42", "campaign_id": "XCOM42", "active": "N"},
+		{"function": "update_list", "list_id": "42001", "active": "Y"},
+		{"function": "update_list", "list_id": "42001", "active": "N"},
+	}
+	for i, w := range want {
+		for k, v := range w {
+			if (*got)[i].form.Get(k) != v {
+				t.Errorf("call %d %s = %q, want %q", i, k, (*got)[i].form.Get(k), v)
+			}
+		}
 	}
 }

@@ -1,3 +1,5 @@
+// Contract facts (.superpowers/sdd/.../vici-api-contract.md): every function but version needs source (>=2 chars) and auth;
+// version runs before auth; flags are uppercase Y/N only; one reply may print NOTICE lines before SUCCESS or ERROR.
 package pbx
 
 import (
@@ -61,8 +63,12 @@ func (a *ViciAPI) Call(ctx context.Context, function string, params [][2]string)
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("ViciDial: HTTP %d", resp.StatusCode)
 	}
-	if strings.HasPrefix(text, "ERROR:") {
-		text = hidePass(text, a.pass)
+	for _, ln := range strings.Split(text, "\n") { // a NOTICE line may come before the ERROR line
+		ln = strings.TrimSpace(ln)
+		if !strings.HasPrefix(ln, "ERROR:") {
+			continue
+		}
+		text = hidePass(ln, a.pass)
 		if strings.Contains(text, "DUPLICATE") && function == "add_lead" {
 			return "", fmt.Errorf("%w: ViciDial: %s", ErrDuplicateLead, text)
 		}
@@ -112,12 +118,18 @@ func (a *ViciAPI) SetRemoteAgent(ctx context.Context, userStart string, active b
 		st = "ACTIVE"
 	}
 	_, err := a.Call(ctx, "update_remote_agent", [][2]string{{"agent_user", userStart}, {"status", st}})
+	if err != nil && strings.Contains(err.Error(), "NO UPDATES DEFINED") { // already in that status
+		return nil
+	}
 	return err
 }
 
 // Hopper lists the campaign's hopper; the reply is tab-separated with a header line naming the columns.
 func (a *ViciAPI) Hopper(ctx context.Context, campaign string) ([]HopperRow, error) {
 	r, err := a.Call(ctx, "hopper_list", [][2]string{{"campaign_id", campaign}, {"header", "YES"}, {"stage", "tab"}})
+	if err != nil && strings.Contains(err.Error(), "NO LEADS IN THE HOPPER") {
+		return []HopperRow{}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -169,6 +181,9 @@ func (a *ViciAPI) SetListActive(ctx context.Context, listID string, active bool)
 
 func (a *ViciAPI) AddUser(ctx context.Context, user, pass, fullName string) error {
 	_, err := a.Call(ctx, "add_user", [][2]string{{"agent_user", user}, {"agent_pass", pass}, {"agent_user_level", "4"}, {"agent_full_name", fullName}, {"agent_user_group", "ADMIN"}})
+	if err != nil && len(pass) >= 4 { // add_user echoes agent_pass in its replies
+		return errors.New(hidePass(err.Error(), pass))
+	}
 	return err
 }
 
