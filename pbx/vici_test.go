@@ -2,6 +2,7 @@ package pbx
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -368,5 +370,155 @@ func TestStoreLink(t *testing.T) {
 	gv, _ := s2.GetVici(v.ID)
 	if gp.Vici != v.ID || gp.VoiceIP != "10.0.0.2" || gv.VoiceIP != "10.0.0.1" {
 		t.Fatalf("link not persisted: %+v %+v", gp, gv)
+	}
+}
+
+// cannedVici is what the Vici state script prints for a lab-like server.
+func cannedVici(drop string) string {
+	acct := strings.ReplaceAll(CarrierAccount(carrierCfg()), "\n", `\n`)
+	dial := strings.ReplaceAll(CarrierDialplan(carrierCfg()), "\n", `\n`)
+	secs := []struct{ name, body string }{
+		{"server", "server_ip\n10.0.0.1\n"},
+		{"carriers", "carrier_id\tcarrier_name\tcarrier_description\tactive\tdialplan_entry\thost\n" +
+			"f04x42\tXorcom 42\tUtilidades XORCOM F-04\tY\t" + dial + "\thost=10.0.0.2\n" +
+			"other\tOtro\t\tN\t\t\n"},
+		{"account", "carrier_id\taccount_entry\nf04x42\t" + acct + "\n"},
+		{"campaigns", "campaign_id\tcampaign_name\tactive\tdial_prefix\tlocal_call_time\tcampaign_recording\tdial_statuses\tdial_method\tdial_timeout\tomit_phone_code\n" +
+			"F04C42\tCamp 42\tY\t942\t9am-9pm\tNEVER\t NEW -\tRATIO\t25\tY\n"},
+		{"lists", "list_id\tlist_name\tcampaign_id\tactive\tleads\n42001\tLista\tF04C42\tN\t7\n"},
+		{"users", "user\n94201\n94202\n"},
+		{"agents", "remote_agent_id\tuser_start\tconf_exten\tstatus\tcampaign_id\tnumber_of_lines\n3\t94201\t8600051\tACTIVE\tF04C42\t2\n"},
+		{"campstatuses", "campaign_id\tstatus\tstatus_name\tselectable\nF04C42\tSINAG\tSin atender\tN\n"},
+		{"recycles", "recycle_id\tcampaign_id\tstatus\tattempt_delay\tattempt_maximum\tactive\n9\tF04C42\tNA\t1800\t3\tY\n"},
+		{"calltimes", "call_time_id\n24hours\n9am-9pm\n"},
+		{"sounds", "hola.wav\nHola.gsm\nhola.gsm\nREADME\nadios.wav\n"},
+		{"live", "campaign_id\tn\nF04C42\t2\n"},
+		{"addrs", "2: eth0    inet 10.0.0.1/24 brd 10.0.0.255 scope global eth0\n3: eth1    inet 192.168.9.5/24 scope global eth1\n"},
+		{"route", "10.0.0.2 dev eth0 src 10.0.0.1 uid 0\n    cache\n"},
+		{"firewall", "running\n"},
+		{"ntpfiles", "f04-42.conf\t" + base64.StdEncoding.EncodeToString([]byte("server 10.0.0.2\n")) + "\n"},
+		{"ntprules", `<rule family="ipv4"><source address="10.0.0.2"/><service name="ntp"/><accept/></rule>` + "\n"},
+		{"probe 9425555", "[ Context 'default' created by 'pbx_config' ]\n  '_942X.' =>           1. AGI(agi://127.0.0.1:4577/call_log)\n                       2. Hangup()\n"},
+		{"probe 7000", "There is no existence of '7000@default'\n"},
+		{"peer", "  Name       : xorcom42\n  Addr->IP     : 10.0.0.2:5060\n  Status       : OK (2 ms)\n"},
+	}
+	var b strings.Builder
+	for _, s := range secs {
+		if s.name != drop {
+			b.WriteString(sectionMark + s.name + "\n" + s.body)
+		}
+	}
+	return b.String()
+}
+
+func TestParseViciState(t *testing.T) {
+	st, err := parseViciState(cannedVici(""), []string{"9425555", "7000"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ServerIP != "10.0.0.1" || !reflect.DeepEqual(st.Addrs, []string{"10.0.0.1", "192.168.9.5"}) || st.RouteSrc != "10.0.0.1" {
+		t.Errorf("addresses: %+v", st)
+	}
+	if len(st.Carriers) != 2 || st.Carriers[0].Host != "10.0.0.2" || !st.Carriers[0].Active || st.Carriers[0].ID != "f04x42" ||
+		st.Carriers[0].Account != CarrierAccount(carrierCfg()) || st.Carriers[0].Dialplan != CarrierDialplan(carrierCfg()) ||
+		st.Carriers[1].Account != "" || st.Carriers[1].Active || st.Carriers[1].Host != "" {
+		t.Errorf("carriers: %+v", st.Carriers)
+	}
+	if want := (ViciCampaign{ID: "F04C42", Name: "Camp 42", DialPrefix: "942", CallTime: "9am-9pm", Recording: "NEVER", DialStatuses: " NEW -",
+		DialMethod: "RATIO", DialTimeout: 25, Active: true, OmitPhoneCode: true}); len(st.Campaigns) != 1 || st.Campaigns[0] != want {
+		t.Errorf("campaigns: %+v", st.Campaigns)
+	}
+	if want := (ViciList{ID: "42001", Name: "Lista", Campaign: "F04C42", Leads: 7}); len(st.Lists) != 1 || st.Lists[0] != want {
+		t.Errorf("lists: %+v", st.Lists)
+	}
+	if !reflect.DeepEqual(st.Users, []string{"94201", "94202"}) {
+		t.Errorf("users: %v", st.Users)
+	}
+	if want := (ViciRemoteAgent{ID: 3, UserStart: "94201", ConfExten: "8600051", Status: "ACTIVE", Campaign: "F04C42", Lines: 2}); len(st.Agents) != 1 || st.Agents[0] != want {
+		t.Errorf("agents: %+v", st.Agents)
+	}
+	if want := (ViciCampStatus{Campaign: "F04C42", Status: "SINAG", Name: "Sin atender"}); len(st.CampStatuses) != 1 || st.CampStatuses[0] != want {
+		t.Errorf("campaign statuses: %+v", st.CampStatuses)
+	}
+	if want := (ViciRecycle{ID: 9, Campaign: "F04C42", Status: "NA", Delay: 1800, Max: 3, Active: true}); len(st.Recycles) != 1 || st.Recycles[0] != want {
+		t.Errorf("recycles: %+v", st.Recycles)
+	}
+	if !reflect.DeepEqual(st.CallTimes, []string{"24hours", "9am-9pm"}) || !reflect.DeepEqual(st.Sounds, []string{"Hola", "adios", "hola"}) {
+		t.Errorf("call times %v sounds %v", st.CallTimes, st.Sounds)
+	}
+	if st.LiveCalls["F04C42"] != 2 || !st.FirewalldUp || st.NTPFiles["f04-42.conf"] != "server 10.0.0.2\n" || !reflect.DeepEqual(st.NTPRules, []string{"10.0.0.2"}) {
+		t.Errorf("live %v fw %v ntp %v %v", st.LiveCalls, st.FirewalldUp, st.NTPFiles, st.NTPRules)
+	}
+	if !reflect.DeepEqual(st.Probes["9425555"], []string{"_942X."}) || len(st.Probes["7000"]) != 0 || len(st.Probes) != 2 {
+		t.Errorf("probes: %v", st.Probes)
+	}
+	if st.Peer != "OK (2 ms)" || st.PeerAddr != "10.0.0.2" {
+		t.Errorf("peer %q %q", st.Peer, st.PeerAddr)
+	}
+}
+
+func TestReadViciStateOneSession(t *testing.T) {
+	var cmds []string
+	var script string
+	addr, fp := fakeSSH(t, func(cmd string, in []byte) (string, string, int) {
+		cmds, script = append(cmds, cmd), string(in)
+		return cannedVici(""), "", 0
+	})
+	v := ViciProfile{Host: sshProfile(t, addr, fp).Host, SSH: sshProfile(t, addr, fp).SSH}
+	st, err := ReadViciState(context.Background(), v, ViciSecrets{SSH: "pw"}, ViciAsk{Site: "42", PBXVoiceIP: "10.0.0.2", Probes: []string{"9425555", "7000"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cmds) != 1 || cmds[0] != "bash -s" || st.ServerIP != "10.0.0.1" {
+		t.Fatalf("one SSH session running the script from stdin, got %q", cmds)
+	}
+	for _, s := range []string{"ip route get 10.0.0.2", `dialplan show 9425555@default`, `dialplan show 7000@default`, `sip show peer xorcom42`,
+		"timeout 5 firewall-cmd --state", "REGEXP_SUBSTR(account_entry, '(?m)^host=.*$')", "<<'SQL'", "sounds_web_directory"} {
+		if !strings.Contains(script, s) {
+			t.Errorf("script lacks %q", s)
+		}
+	}
+	if strings.Contains(script, "SELECT *") || strings.Contains(script, "select *") {
+		t.Error("never SELECT * on carrier tables")
+	}
+	// the only whole account_entry read is the F-04 carrier's
+	rest := strings.ReplaceAll(script, "REGEXP_SUBSTR(account_entry", "")
+	if strings.Count(rest, "account_entry") != 1 {
+		t.Fatalf("exactly one whole account_entry read, got %d", strings.Count(rest, "account_entry"))
+	}
+	for _, line := range strings.Split(rest, "\n") {
+		if strings.Contains(line, "account_entry") && !strings.Contains(line, "WHERE carrier_description = 'Utilidades XORCOM F-04'") {
+			t.Errorf("account_entry read without the F-04 WHERE: %s", line)
+		}
+	}
+}
+
+func TestReadViciStateRejectsBadAsk(t *testing.T) {
+	calls := 0
+	addr, fp := fakeSSH(t, func(string, []byte) (string, string, int) { calls++; return cannedVici(""), "", 0 })
+	v := ViciProfile{Host: sshProfile(t, addr, fp).Host, SSH: sshProfile(t, addr, fp).SSH}
+	for _, ask := range []ViciAsk{{Site: "4x"}, {Site: "4"}, {PBXVoiceIP: "1.2.3"}, {Probes: []string{"12;rm"}}} {
+		if _, err := ReadViciState(context.Background(), v, ViciSecrets{SSH: "pw"}, ask); err == nil {
+			t.Errorf("%+v must be refused", ask)
+		}
+	}
+	if calls != 0 {
+		t.Errorf("a bad ask reached the SSH server %d times", calls)
+	}
+}
+
+func TestParseViciStateErrors(t *testing.T) {
+	for _, drop := range []string{"carriers", "server", "peer", "sounds", "probe 7000"} {
+		if _, err := parseViciState(cannedVici(drop), []string{"9425555", "7000"}); err == nil {
+			t.Errorf("missing %q must be an error", drop)
+		}
+	}
+	two := strings.Replace(cannedVici(""), "10.0.0.1\n"+sectionMark+"carriers", "10.0.0.1\n10.0.0.9\n"+sectionMark+"carriers", 1)
+	if _, err := parseViciState(two, []string{"9425555", "7000"}); err == nil || !strings.Contains(err.Error(), "varios servidores") {
+		t.Errorf("two servers: %v", err)
+	}
+	bad := strings.Replace(cannedVici(""), sectionMark+"users\n", sectionMark+"error users\n", 1)
+	if _, err := parseViciState(bad, nil); err == nil {
+		t.Error("an error mark must fail")
 	}
 }

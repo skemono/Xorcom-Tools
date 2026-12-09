@@ -1,0 +1,307 @@
+package pbx
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// ViciCarrierDesc marks the carriers F-04 owns; only their account_entry is ever read whole.
+const ViciCarrierDesc = "Utilidades XORCOM F-04"
+
+// ViciAsk is what the planner wants probed besides the fixed reads. Every field is optional.
+type ViciAsk struct {
+	Site, PBXVoiceIP string
+	Probes           []string
+}
+
+type ViciCarrier struct {
+	ID, Name, Description, Host, Account, Dialplan string
+	Active                                         bool
+} // Account only for F-04 carriers
+
+type ViciCampaign struct {
+	ID, Name, DialPrefix, CallTime, Recording, DialStatuses, DialMethod string
+	DialTimeout                                                         int
+	Active, OmitPhoneCode                                               bool
+}
+
+type ViciList struct {
+	ID, Name, Campaign string
+	Active             bool
+	Leads              int
+}
+
+type ViciRemoteAgent struct {
+	ID                                     int
+	UserStart, ConfExten, Status, Campaign string
+	Lines                                  int
+}
+
+type ViciCampStatus struct {
+	Campaign, Status, Name string
+	Selectable             bool
+}
+
+type ViciRecycle struct {
+	ID               int
+	Campaign, Status string
+	Delay, Max       int
+	Active           bool
+}
+
+// ViciState is everything F-04 needs to know about the ViciDial server, read in one SSH session.
+type ViciState struct {
+	ServerIP     string
+	Addrs        []string
+	RouteSrc     string
+	Carriers     []ViciCarrier
+	Campaigns    []ViciCampaign
+	Lists        []ViciList
+	Users        []string
+	Agents       []ViciRemoteAgent
+	CampStatuses []ViciCampStatus
+	Recycles     []ViciRecycle
+	CallTimes    []string
+	Sounds       []string
+	LiveCalls    map[string]int
+	NTPFiles     map[string]string // "f04-42.conf" -> content
+	NTPRules     []string          // public.xml source addresses with service ntp
+	FirewalldUp  bool
+	Probes       map[string][]string // number -> matching patterns in default
+	Peer         string              // `sip show peer xorcom<Site>`: Status ("OK (2 ms)", "UNREACHABLE", "")
+	PeerAddr     string              // the Addr->IP host, without the port
+}
+
+var reSiteCode = regexp.MustCompile(`^[0-9]{2}$`)
+
+// validAsk checks everything that reaches the shell. site/probes/ring group are digits, IPs are IPv4.
+func validAsk(site string, ips []string, nums ...string) error {
+	if site != "" && !reSiteCode.MatchString(site) {
+		return fmt.Errorf("sitio inválido «%s»", site)
+	}
+	for _, ip := range ips {
+		if ip != "" && !isIPv4(ip) {
+			return fmt.Errorf("IP inválida «%s»", ip)
+		}
+	}
+	for _, n := range nums {
+		if n != "" && (!reDigits.MatchString(n) || len(n) > 20) {
+			return fmt.Errorf("número inválido «%s»", n)
+		}
+	}
+	return nil
+}
+
+// shSection adds a "@@f03 <name>" mark and then the shell commands that print its content.
+func shSection(b *strings.Builder, name, body string) {
+	fmt.Fprintf(b, "echo '%s%s'\n%s\n", sectionMark, name, body)
+}
+
+// netSections adds the address and route sections both boxes share. other is the other box's voice IP.
+func netSections(b *strings.Builder, other string) {
+	shSection(b, "addrs", "ip -4 -o addr show scope global 2>/dev/null; true")
+	if other != "" {
+		shSection(b, "route", "ip route get "+other+" 2>/dev/null; true")
+	} else {
+		shSection(b, "route", "true")
+	}
+}
+
+func peerSection(b *strings.Builder, name string) {
+	if name == "" {
+		shSection(b, "peer", "true")
+		return
+	}
+	shSection(b, "peer", `asterisk -rx "sip show peer `+name+`" 2>/dev/null; true`)
+}
+
+const viciChronyDir = "/etc/chrony.d"
+
+func viciStateScript(a ViciAsk) string {
+	var b strings.Builder
+	q := func(name, sql string) { sqlSectionDB(&b, "asterisk", name, sql) }
+	q("server", "SELECT server_ip FROM servers;")
+	// account_entry: only its host line for every carrier; the whole entry for the F-04 ones alone
+	q("carriers", "SELECT carrier_id, carrier_name, IFNULL(carrier_description, '') AS carrier_description, active, "+
+		"IFNULL(dialplan_entry, '') AS dialplan_entry, IFNULL(REGEXP_SUBSTR(account_entry, '(?m)^host=.*$'), '') AS host FROM vicidial_server_carriers;")
+	q("account", "SELECT carrier_id, account_entry FROM vicidial_server_carriers WHERE carrier_description = '"+ViciCarrierDesc+"';")
+	q("campaigns", "SELECT campaign_id, campaign_name, active, IFNULL(dial_prefix, '') AS dial_prefix, IFNULL(local_call_time, '') AS local_call_time, "+
+		"IFNULL(campaign_recording, '') AS campaign_recording, IFNULL(dial_statuses, '') AS dial_statuses, IFNULL(dial_method, '') AS dial_method, "+
+		"IFNULL(dial_timeout, 0) AS dial_timeout, IFNULL(omit_phone_code, 'N') AS omit_phone_code FROM vicidial_campaigns;")
+	q("lists", "SELECT l.list_id, IFNULL(l.list_name, '') AS list_name, IFNULL(l.campaign_id, '') AS campaign_id, l.active, "+
+		"(SELECT COUNT(*) FROM vicidial_list v WHERE v.list_id = l.list_id) AS leads FROM vicidial_lists l;")
+	q("users", "SELECT user FROM vicidial_users WHERE user REGEXP '^9[0-9]{4}$';")
+	q("agents", "SELECT remote_agent_id, user_start, IFNULL(conf_exten, '') AS conf_exten, IFNULL(status, '') AS status, "+
+		"IFNULL(campaign_id, '') AS campaign_id, IFNULL(number_of_lines, 0) AS number_of_lines FROM vicidial_remote_agents;")
+	q("campstatuses", "SELECT campaign_id, status, IFNULL(status_name, '') AS status_name, IFNULL(selectable, 'N') AS selectable "+
+		"FROM vicidial_campaign_statuses WHERE status = 'SINAG';")
+	q("recycles", "SELECT recycle_id, campaign_id, status, attempt_delay, attempt_maximum, active FROM vicidial_lead_recycle;")
+	q("calltimes", "SELECT call_time_id FROM vicidial_call_times;")
+	// the audio store directory name is random: never echoed, and mysql's own errors are dropped
+	shSection(&b, "sounds", `d=$(mysql -N asterisk -e "SELECT sounds_web_directory FROM system_settings" </dev/null 2>/dev/null)
+for r in /srv/www/htdocs /var/www/html; do [ -n "$d" ] && [ -d "$r/$d" ] && { ls -1 "$r/$d" 2>/dev/null; break; }; done; true`)
+	q("live", "SELECT campaign_id, COUNT(*) AS n FROM vicidial_auto_calls GROUP BY campaign_id;")
+	netSections(&b, a.PBXVoiceIP)
+	shSection(&b, "firewall", "timeout 5 firewall-cmd --state 2>/dev/null; true")
+	shSection(&b, "ntpfiles", `for f in `+viciChronyDir+`/f04-*.conf; do [ -e "$f" ] && printf '%s\t%s\n' "${f##*/}" "$(base64 -w0 "$f")"; done; true`)
+	shSection(&b, "ntprules", `grep 'service name="ntp"' /etc/firewalld/zones/public.xml 2>/dev/null; true`)
+	for _, n := range a.Probes {
+		shSection(&b, "probe "+n, `asterisk -rx "dialplan show `+n+`@default"`)
+	}
+	peerSection(&b, siteName("xorcom", a.Site))
+	return b.String()
+}
+
+func siteName(prefix, site string) string {
+	if site == "" {
+		return ""
+	}
+	return prefix + site
+}
+
+// ReadViciState reads the ViciDial server in one SSH session. Nothing is changed.
+func ReadViciState(ctx context.Context, v ViciProfile, sec ViciSecrets, ask ViciAsk) (ViciState, error) {
+	if err := validAsk(ask.Site, []string{ask.PBXVoiceIP}, ask.Probes...); err != nil {
+		return ViciState{}, err
+	}
+	out, err := SSHExec(ctx, v.SSHTarget(), sec.SSH, sec.SSHKey, "bash -s", strings.NewReader(viciStateScript(ask)))
+	if err != nil {
+		return ViciState{}, fmt.Errorf("no se pudo leer el estado del ViciDial: %w", err)
+	}
+	return parseViciState(out, ask.Probes)
+}
+
+var (
+	reInet    = regexp.MustCompile(`\binet ([0-9.]+)/`)
+	reSrc     = regexp.MustCompile(`\bsrc ([0-9.]+)`)
+	rePeerSt  = regexp.MustCompile(`(?m)^\s*Status\s*:\s*(.*?)\s*$`)
+	rePeerIP  = regexp.MustCompile(`(?m)^\s*Addr->IP\s*:\s*([0-9.]+):`)
+	reNTPRule = regexp.MustCompile(`<source address="([^"]+)"`)
+	reDialPat = regexp.MustCompile(`(?m)^\s*'([^']+)'\s*=>`)
+)
+
+func atoiS(s string) int { n, _ := strconv.Atoi(strings.TrimSpace(s)); return n }
+
+func isYes(s string) bool { return s == "Y" || s == "yes" || s == "1" }
+
+func allMatches(re *regexp.Regexp, s string) []string {
+	var r []string
+	for _, m := range re.FindAllStringSubmatch(s, -1) {
+		r = append(r, m[1])
+	}
+	return r
+}
+
+func firstMatch(re *regexp.Regexp, s string) string {
+	if m := re.FindStringSubmatch(s); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+// needSections errors unless every named section came back: a partial answer is never an empty state.
+func needSections(sec map[string]string, box string, names ...string) error {
+	for _, n := range names {
+		if _, ok := sec[n]; !ok {
+			return fmt.Errorf("respuesta inesperada %s al leer el estado (falta «%s»)", box, n)
+		}
+	}
+	return nil
+}
+
+func parseViciState(out string, probes []string) (ViciState, error) {
+	sec, err := splitSections(out)
+	if err != nil {
+		return ViciState{}, err
+	}
+	need := []string{"server", "carriers", "account", "campaigns", "lists", "users", "agents", "campstatuses", "recycles", "calltimes",
+		"sounds", "live", "addrs", "route", "firewall", "ntpfiles", "ntprules", "peer"}
+	for _, n := range probes {
+		need = append(need, "probe "+n)
+	}
+	if err := needSections(sec, "del ViciDial", need...); err != nil {
+		return ViciState{}, err
+	}
+	st := ViciState{LiveCalls: map[string]int{}, NTPFiles: map[string]string{}, Probes: map[string][]string{}}
+	servers := parseBatch(sec["server"])
+	if len(servers) > 1 {
+		return ViciState{}, errors.New("el ViciDial tiene varios servidores: no soportado")
+	}
+	if len(servers) == 1 {
+		st.ServerIP = servers[0]["server_ip"]
+	}
+	st.Addrs = allMatches(reInet, sec["addrs"])
+	st.RouteSrc = firstMatch(reSrc, sec["route"])
+	accounts := map[string]string{}
+	for _, r := range parseBatch(sec["account"]) {
+		accounts[r["carrier_id"]] = r["account_entry"]
+	}
+	for _, r := range parseBatch(sec["carriers"]) {
+		st.Carriers = append(st.Carriers, ViciCarrier{ID: r["carrier_id"], Name: r["carrier_name"], Description: r["carrier_description"],
+			Host: strings.TrimPrefix(r["host"], "host="), Account: accounts[r["carrier_id"]], Dialplan: r["dialplan_entry"], Active: isYes(r["active"])})
+	}
+	for _, r := range parseBatch(sec["campaigns"]) {
+		st.Campaigns = append(st.Campaigns, ViciCampaign{ID: r["campaign_id"], Name: r["campaign_name"], DialPrefix: r["dial_prefix"],
+			CallTime: r["local_call_time"], Recording: r["campaign_recording"], DialStatuses: r["dial_statuses"], DialMethod: r["dial_method"],
+			DialTimeout: atoiS(r["dial_timeout"]), Active: isYes(r["active"]), OmitPhoneCode: isYes(r["omit_phone_code"])})
+	}
+	for _, r := range parseBatch(sec["lists"]) {
+		st.Lists = append(st.Lists, ViciList{ID: r["list_id"], Name: r["list_name"], Campaign: r["campaign_id"], Active: isYes(r["active"]), Leads: atoiS(r["leads"])})
+	}
+	for _, r := range parseBatch(sec["users"]) {
+		st.Users = append(st.Users, r["user"])
+	}
+	for _, r := range parseBatch(sec["agents"]) {
+		st.Agents = append(st.Agents, ViciRemoteAgent{ID: atoiS(r["remote_agent_id"]), UserStart: r["user_start"], ConfExten: r["conf_exten"],
+			Status: r["status"], Campaign: r["campaign_id"], Lines: atoiS(r["number_of_lines"])})
+	}
+	for _, r := range parseBatch(sec["campstatuses"]) {
+		st.CampStatuses = append(st.CampStatuses, ViciCampStatus{Campaign: r["campaign_id"], Status: r["status"], Name: r["status_name"], Selectable: isYes(r["selectable"])})
+	}
+	for _, r := range parseBatch(sec["recycles"]) {
+		st.Recycles = append(st.Recycles, ViciRecycle{ID: atoiS(r["recycle_id"]), Campaign: r["campaign_id"], Status: r["status"],
+			Delay: atoiS(r["attempt_delay"]), Max: atoiS(r["attempt_maximum"]), Active: isYes(r["active"])})
+	}
+	for _, r := range parseBatch(sec["calltimes"]) {
+		st.CallTimes = append(st.CallTimes, r["call_time_id"])
+	}
+	seen := map[string]bool{}
+	for _, f := range strings.Fields(sec["sounds"]) {
+		for _, ext := range []string{".wav", ".gsm"} {
+			if n, ok := strings.CutSuffix(f, ext); ok && n != "" && !seen[n] {
+				seen[n] = true
+				st.Sounds = append(st.Sounds, n)
+			}
+		}
+	}
+	sort.Strings(st.Sounds)
+	for _, r := range parseBatch(sec["live"]) {
+		st.LiveCalls[r["campaign_id"]] = atoiS(r["n"])
+	}
+	st.FirewalldUp = strings.TrimSpace(sec["firewall"]) == "running"
+	for _, line := range strings.Split(sec["ntpfiles"], "\n") {
+		if f := strings.Split(strings.TrimRight(line, "\r"), "\t"); len(f) == 2 {
+			raw, err := base64.StdEncoding.DecodeString(f[1])
+			if err != nil {
+				return ViciState{}, fmt.Errorf("no se pudo leer %s: %v", f[0], err)
+			}
+			st.NTPFiles[f[0]] = string(raw)
+		}
+	}
+	for _, line := range strings.Split(sec["ntprules"], "\n") {
+		if m := reNTPRule.FindStringSubmatch(line); m != nil {
+			st.NTPRules = append(st.NTPRules, m[1])
+		}
+	}
+	for _, n := range probes {
+		st.Probes[n] = allMatches(reDialPat, sec["probe "+n])
+	}
+	st.Peer, st.PeerAddr = firstMatch(rePeerSt, sec["peer"]), firstMatch(rePeerIP, sec["peer"])
+	return st, nil
+}
