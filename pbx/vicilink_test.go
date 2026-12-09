@@ -813,7 +813,7 @@ func TestPlanLinkRefusesOtherPBXSite(t *testing.T) { // review probe 1
 	vs, _ := installed42()
 	c := cfg42()
 	c.PBXVoiceIP = "10.0.0.3"
-	if _, err := PlanLink(vs, pbxEmpty(), c); err == nil || !strings.Contains(err.Error(), "el sitio 42 es de la PBX 10.0.0.2") {
+	if _, err := PlanLink(vs, pbxEmpty(), c); err == nil || !strings.Contains(err.Error(), "el sitio 42 pertenece a la PBX 10.0.0.2") {
 		t.Errorf("err=%v", err)
 	}
 }
@@ -1010,5 +1010,75 @@ func TestPlanUnlinkRefusesOtherPBX(t *testing.T) {
 	ps.Addrs = []string{"10.0.0.3"}
 	if _, err := PlanUnlink(vs, ps, "42"); err == nil || !strings.Contains(err.Error(), "10.0.0.2") {
 		t.Errorf("err=%v", err)
+	}
+}
+
+// ---- fix round 2 ----
+
+func TestVerifyLinkRemoveSeesLeftovers(t *testing.T) {
+	vs, ps := installed42()
+	vs.NTPRules = []string{"10.0.0.2"}
+	un, _ := PlanUnlink(vs, ps, "42")
+	done := append([]LinkStep(nil), un.Steps...)
+	for i := range done {
+		done[i].Status = CbApplied
+	}
+	// the carrier and the users are gone; everything else of the Vici is still there, and the list is active
+	vs.Carriers, vs.Users = nil, nil
+	got := map[string]string{}
+	for _, s := range VerifyLink(un, done, vs, ps) {
+		got[s.Kind] = s.Status
+	}
+	for _, k := range []string{LkAgent, LkList, LkRecycle, LkCampStatus, LkCampaign} {
+		if got[k] != CbFailed {
+			t.Errorf("%s still there but %s", k, got[k])
+		}
+	}
+	if got[LkCarrier] != CbApplied || got[LkUsers] != CbApplied {
+		t.Errorf("carrier %s users %s", got[LkCarrier], got[LkUsers])
+	}
+	vs, ps = installed42() // the carrier itself
+	un, _ = PlanUnlink(vs, ps, "42")
+	vs.NTPFiles["f04-42.conf"] = ""
+	vs.NTPRules = []string{"10.0.0.2"}
+	vs.Carriers = nil
+	vs.Campaigns, vs.Agents, vs.CampStatuses, vs.Recycles, vs.Users = nil, nil, nil, nil, nil
+	vs.Lists[0].Active = false
+	delete(vs.NTPFiles, "f04-42.conf")
+	for _, s := range VerifyLink(un, []LinkStep{{Kind: LkViciNTP, Status: CbApplied}}, vs, ps) {
+		if s.Status != CbFailed {
+			t.Errorf("the NTP rule is still there: %+v", s)
+		}
+	}
+}
+
+func TestPlanUnlinkRefusesUnreadablePBX(t *testing.T) {
+	vs, ps := installed42()
+	ps.Addrs = nil
+	if _, err := PlanUnlink(vs, ps, "42"); err == nil || !strings.Contains(err.Error(), "no se pudo leer la IP de la PBX") {
+		t.Errorf("err=%v", err)
+	}
+}
+
+func TestOtherPBXRefusalComesFirst(t *testing.T) {
+	vs, ps := installed42()
+	vs.Agents[0].Status = "ACTIVE"
+	c := cfg42()
+	c.PBXVoiceIP = "10.0.0.3"
+	_, err := PlanLink(vs, pbxEmpty(), c)
+	if err == nil || strings.Contains(err.Error(), "detenga") || strings.Contains(err.Error(), "use Quitar") || !strings.Contains(err.Error(), "10.0.0.2") {
+		t.Errorf("link: %v", err)
+	}
+	ps.Addrs = []string{"10.0.0.3"}
+	if _, err = PlanUnlink(vs, ps, "42"); err == nil || strings.Contains(err.Error(), "detenga") || strings.Contains(err.Error(), "use Quitar") {
+		t.Errorf("unlink: %v", err)
+	}
+}
+
+func TestInstalledConfigMoHAnyClass(t *testing.T) {
+	vs, ps := installed42()
+	ps.RingGroups[0].RingbackID = 2
+	if c, _ := InstalledConfig(vs, ps, "42"); !c.MoH {
+		t.Error("any music class is MoH")
 	}
 }

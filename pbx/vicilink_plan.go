@@ -292,7 +292,7 @@ func InstalledConfig(vs ViciState, ps LinkPBXState, site string) (LinkConfig, bo
 	}
 	ag := vs.siteAgent(site)
 	if g := ps.ringGroup(site); g != nil {
-		c.Dest, c.RingGroup, c.Members, c.MoH = "ringgroup", g.Extension, g.Members, g.RingbackID == 1
+		c.Dest, c.RingGroup, c.Members, c.MoH = "ringgroup", g.Extension, g.Members, g.RingbackID != 0
 	} else if ag != nil {
 		c.Dest, c.Queue = "queue", strings.TrimPrefix(ag.ConfExten, "8888"+site)
 	}
@@ -623,7 +623,7 @@ func planSteps(vs ViciState, ps LinkPBXState, c LinkConfig) LinkPlan {
 			d.set("número", og.Extension, c.RingGroup)
 			d.set("tiempo de timbre", og.RingTime, c.RingTime)
 			d.set("miembros", strings.Join(sortedCopy(og.Members), " "), strings.Join(sortedCopy(c.Members), " "))
-			d.set("mientras timbra", holdName(og.RingbackID == 1), holdName(c.MoH))
+			d.set("mientras timbra", holdName(og.RingbackID != 0), holdName(c.MoH))
 		}
 		add(piece(LkRingGroup, "Grupo de timbrado "+c.RingGroup, og != nil, fmt.Sprintf("%s, %d s, miembros %s", c.RingGroup, c.RingTime, strings.Join(sortedCopy(c.Members), " ")), d, block))
 	}
@@ -703,6 +703,10 @@ func running(vs ViciState, site string) error {
 	return nil
 }
 
+func errOtherPBX(site, host string) error {
+	return fmt.Errorf("el sitio %s pertenece a la PBX %s: elija otro código de sitio; si la IP de voz de esa PBX cambió, limpie el sitio a mano en el Vici (carrier XCOM%s)", site, host, site)
+}
+
 // PlanLink plans Aplicar: what to create, change, skip or remove, and what is blocked.
 func PlanLink(vs ViciState, ps LinkPBXState, c LinkConfig) (LinkPlan, error) {
 	if err := c.Validate(); err != nil {
@@ -711,11 +715,11 @@ func PlanLink(vs ViciState, ps LinkPBXState, c LinkConfig) (LinkPlan, error) {
 	if linkName(c.ViciName) == "" || linkName(c.PBXName) == "" {
 		return LinkPlan{}, errors.New("falta el nombre del servidor ViciDial o de la PBX para nombrar lo que se crea")
 	}
+	if cr := f04Carrier(vs, c.Site); cr != nil && cr.Host != c.PBXVoiceIP {
+		return LinkPlan{}, errOtherPBX(c.Site, cr.Host)
+	}
 	if err := running(vs, c.Site); err != nil {
 		return LinkPlan{}, err
-	}
-	if cr := f04Carrier(vs, c.Site); cr != nil && cr.Host != c.PBXVoiceIP {
-		return LinkPlan{}, fmt.Errorf("el sitio %s es de la PBX %s: elija otro código de sitio", c.Site, cr.Host)
 	}
 	const immutable = "para cambiar el servidor ViciDial, el código de sitio o el tipo de destino, use Quitar y luego Aplicar"
 	if site, ok := LinkedSite(vs, c.PBXVoiceIP); ok && site != c.Site {
@@ -744,19 +748,22 @@ func PlanUnlink(vs ViciState, ps LinkPBXState, site string) (LinkPlan, error) {
 	if !reSite.MatchString(site) {
 		return LinkPlan{}, errors.New("el código de sitio debe ser de dos dígitos, del 10 al 99")
 	}
-	if err := running(vs, site); err != nil {
-		return LinkPlan{}, err
-	}
 	camp := campID(site)
 	cr := f04Carrier(vs, site)
-	if cr != nil && len(ps.Addrs) > 0 {
+	if cr != nil {
+		if len(ps.Addrs) == 0 {
+			return LinkPlan{}, errors.New("no se pudo leer la IP de la PBX: no se puede comprobar que el sitio " + site + " sea de esta PBX")
+		}
 		mine := false
 		for _, a := range ps.Addrs {
 			mine = mine || a == cr.Host
 		}
 		if !mine {
-			return LinkPlan{}, fmt.Errorf("el sitio %s es de la PBX %s", site, cr.Host)
+			return LinkPlan{}, errOtherPBX(site, cr.Host)
 		}
+	}
+	if err := running(vs, site); err != nil {
+		return LinkPlan{}, err
 	}
 	plan := LinkPlan{Remove: true}
 	if c, ok := InstalledConfig(vs, ps, site); ok {
@@ -863,14 +870,31 @@ func VerifyLink(plan LinkPlan, steps []LinkStep, vs ViciState, ps LinkPBXState) 
 	for _, s := range now.Steps {
 		left[s.Kind] = s
 	}
-	if plan.Remove { // the users are no longer F-04's once the carrier is gone: look for them by name
-		for _, u := range plan.DelUsers {
-			for _, v := range vs.Users {
-				if u == v {
-					left[LkUsers] = LinkStep{Kind: LkUsers, Status: CbNew}
-				}
+	if plan.Remove { // once the carrier is gone the re-plan sees nothing of the Vici: look each object up by key
+		camp, site := campID(plan.Config.Site), plan.Config.Site
+		still := func(kind string, present bool) {
+			if present {
+				left[kind] = LinkStep{Kind: kind, Status: CbNew}
 			}
 		}
+		for _, u := range plan.DelUsers {
+			for _, v := range vs.Users {
+				still(LkUsers, u == v)
+			}
+		}
+		still(LkAgent, vs.siteAgent(site) != nil)
+		still(LkCampaign, vs.campaign(camp) != nil)
+		still(LkCarrier, f04Carrier(vs, site) != nil)
+		if ls := vs.list(listID(site)); ls != nil {
+			still(LkList, ls.Active)
+		}
+		for _, r := range vs.Recycles {
+			still(LkRecycle, r.Campaign == camp && r.Status == "SINAG")
+		}
+		for _, st := range vs.CampStatuses {
+			still(LkCampStatus, st.Campaign == camp && st.Status == "SINAG")
+		}
+		still(LkViciNTP, vs.hasNTPFile("f04-"+site+".conf") || vs.hasRule(plan.Config.PBXVoiceIP))
 	}
 	for i, s := range out {
 		if s.Status != CbApplied {
