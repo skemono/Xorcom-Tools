@@ -125,7 +125,7 @@ func CarrierDialplan(c LinkConfig) string {
 	const agi = "AGI(agi://127.0.0.1:4577/call_log)"
 	var b strings.Builder
 	l := func(ext, step, app string) { fmt.Fprintf(&b, "exten => %s,%s,%s\n", ext, step, app) }
-	cust, agent := "_"+c.Prefix+s+"X.", "_8888"+s+"X."
+	cust, agent := "_9"+s+"X.", "_8888"+s+"X."
 	l(cust, "1", agi)
 	l(cust, "n", "Dial(SIP/xorcom"+s+"/"+c.Prefix+"${EXTEN:3},"+rt+",tTo)")
 	l(cust, "n", "Hangup()")
@@ -161,6 +161,7 @@ var (
 	reAccSite  = regexp.MustCompile(`(?m)^\[xorcom([0-9]{2})\]$`)
 	reAccHost  = regexp.MustCompile(`(?m)^host=(.+)$`)
 	reAgentDia = regexp.MustCompile(`(?m)^exten => _8888[0-9]{2}X\.,n,Dial\(.*,([0-9]+),tTo`)
+	reCustDial = regexp.MustCompile(`(?m)^exten => _9[0-9]{2}X\.,n,Dial\(SIP/xorcom[0-9]{2}/([0-9]*)\$\{EXTEN:3\},`)
 	reAudioPl  = regexp.MustCompile(`(?m)^exten => _8888[0-9]{2}X\.,n,Playback\((.+)\)$`)
 )
 
@@ -184,12 +185,11 @@ func ParseCarrier(account, dialplan string) (LinkConfig, bool) {
 	}
 	c.Site, c.PBXVoiceIP = m1[1], m2[1]
 	c.RingTime, _ = strconv.Atoi(m3[1])
-	first, _, _ := strings.Cut(dialplan, ",1,")
-	pre, ok := strings.CutPrefix(first, "exten => _")
-	if !ok || !strings.HasSuffix(pre, c.Site+"X.") {
+	pm := reCustDial.FindStringSubmatch(dialplan)
+	if pm == nil {
 		return LinkConfig{}, false
 	}
-	c.Prefix = strings.TrimSuffix(pre, c.Site+"X.")
+	c.Prefix = pm[1]
 	c.AgentName = strings.Contains(dialplan, "f04cid")
 	c.NoAnswer = strings.Contains(dialplan, "hangup_handler_push")
 	if m := reAudioPl.FindStringSubmatch(dialplan); m != nil {

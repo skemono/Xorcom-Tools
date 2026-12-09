@@ -52,8 +52,12 @@ func TestCarrierDialplanVariants(t *testing.T) {
 	}
 	c = carrierCfg()
 	c.Prefix = ""
-	if d := CarrierDialplan(c); !strings.Contains(d, "Dial(SIP/xorcom42/${EXTEN:3},25,tTo)") {
-		t.Errorf("Prefix empty:\n%s", d)
+	if d := CarrierDialplan(c); !strings.Contains(d, "exten => _942X.,1,") || !strings.Contains(d, "Dial(SIP/xorcom42/${EXTEN:3},25,tTo)") {
+		t.Errorf("Prefix empty: %s", d)
+	}
+	c.Prefix = "0"
+	if d := CarrierDialplan(c); !strings.Contains(d, "exten => _942X.,1,") || !strings.Contains(d, "Dial(SIP/xorcom42/0${EXTEN:3},25,tTo)") {
+		t.Errorf("Prefix 0: %s", d)
 	}
 }
 
