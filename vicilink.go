@@ -1,0 +1,545 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/skemono/Xorcom-Tools/pbx"
+	"github.com/wailsapp/wails/v3/pkg/application"
+)
+
+// ViciLinkService is F-04: links the active PBX to a ViciDial server (install) or unlinks it (Quitar).
+type ViciLinkService struct {
+	profiles *ProfileService
+	mu       sync.Mutex
+	last     *linkRun // exactly what Apply runs: the last preview
+}
+
+type linkRun struct {
+	profileID, viciID string
+	plan              pbx.LinkPlan
+}
+
+type LinkView struct {
+	Vicis      []pbx.ViciProfile `json:"vicis"`
+	ViciID     string            `json:"viciID"`
+	Linked     bool              `json:"linked"`
+	Distinct   bool              `json:"distinct"` // the two boxes share no address: they are different servers
+	Site       string            `json:"site"`
+	Config     pbx.LinkConfig    `json:"config"`
+	DestAuto   string            `json:"destAuto"`
+	NTPOffered bool              `json:"ntpOffered"`
+	PBX        pbx.LinkPBXState  `json:"pbx"`
+	Vici       pbx.ViciState     `json:"vici"`
+	NoSite     string            `json:"noSite"` // why no code is free
+}
+
+type LinkPreview struct {
+	Plan    pbx.LinkPlan `json:"plan"`
+	Route   string       `json:"route"`
+	New     int          `json:"new"`
+	Skip    int          `json:"skip"`
+	Blocked int          `json:"blocked"`
+}
+
+type LinkResult struct {
+	Folio    int            `json:"folio"`
+	Steps    []pbx.LinkStep `json:"steps"`
+	Applied  int            `json:"applied"`
+	Skipped  int            `json:"skipped"`
+	Failed   int            `json:"failed"`
+	NotRun   int            `json:"notRun"`
+	Warnings []string       `json:"warnings"`
+}
+
+const (
+	linkReadTimeout  = 60 * time.Second
+	linkApplyTimeout = 5 * time.Minute
+	peerWait         = 90 * time.Second
+)
+
+var errLinkChanged = errors.New("la PBX o el Vici cambiaron desde la vista previa: vuelva a generarla")
+
+// ---- pure helpers ----
+
+// proposeVoiceIP: the profile's value, else the route source toward the other box, else the single address.
+func proposeVoiceIP(profile, routeSrc string, addrs []string) string {
+	switch {
+	case profile != "":
+		return profile
+	case routeSrc != "":
+		return routeSrc
+	case len(addrs) == 1:
+		return addrs[0]
+	}
+	return ""
+}
+
+// ntpOffered: the NTP step is offered when the PBX cannot reach any time source, or F-04's file is already there.
+func ntpOffered(ps pbx.LinkPBXState) bool { return ps.NTPReachable == 0 || ps.NTPFile != "" }
+
+// ipOf is the first of the values that is an IPv4 address (a profile's voice IP, else its host).
+func ipOf(vals ...string) string {
+	for _, v := range vals {
+		if ip := net.ParseIP(v); ip != nil && ip.To4() != nil && !strings.Contains(v, ":") {
+			return v
+		}
+	}
+	return ""
+}
+
+// checkLinkRun refuses an Apply that would not run exactly what the user previewed, or that has nothing to do.
+func checkLinkRun(r *linkRun, profileID, viciID string) error {
+	if r == nil {
+		return errors.New("no hay vista previa: genérela primero")
+	}
+	if r.profileID != profileID || r.viciID != viciID {
+		return errors.New("la vista previa no corresponde a la PBX o al ViciDial actual: genérela de nuevo")
+	}
+	n := 0
+	for _, st := range r.plan.Steps {
+		switch st.Status {
+		case pbx.CbBlocked: // RunLink would run the steps before a blocked one
+			return errors.New("hay pasos bloqueados: resuélvalos antes de aplicar")
+		case pbx.CbNew:
+			n++
+		}
+	}
+	if n == 0 {
+		return errors.New("no hay cambios para aplicar: todo ya está así")
+	}
+	return nil
+}
+
+// sameLinkSteps: the same steps in the same order with the same outcome, and the same texts the run writes.
+func sameLinkSteps(a, b pbx.LinkPlan) bool {
+	if len(a.Steps) != len(b.Steps) || a.Dialplan != b.Dialplan || a.Account != b.Account ||
+		strings.Join(a.AddUsers, ",") != strings.Join(b.AddUsers, ",") || strings.Join(a.DelUsers, ",") != strings.Join(b.DelUsers, ",") {
+		return false
+	}
+	for i := range a.Steps {
+		x, y := a.Steps[i], b.Steps[i]
+		if x.Kind != y.Kind || x.Box != y.Box || x.Action != y.Action || x.Status != y.Status || x.After != y.After {
+			return false
+		}
+	}
+	return true
+}
+
+var viciAPIFunctions = []string{"add_list", "update_list", "add_user", "update_user", "add_lead", "batch_update_lead", "update_remote_agent", "hopper_list", "version"}
+
+// missingViciRights lists what the web user's row lacks for F-04 (the API's `version` call proves none of it).
+func missingViciRights(row map[string]string) []string {
+	var m []string
+	if row["active"] != "Y" {
+		m = append(m, "usuario activo")
+	}
+	if lv, err := strconv.Atoi(strings.TrimSpace(row["user_level"])); err != nil || lv < 8 {
+		m = append(m, "nivel de usuario 8 o más")
+	}
+	for _, f := range []string{"vdc_agent_api_access", "modify_users", "delete_users", "modify_lists", "modify_remoteagents", "view_reports"} {
+		if row[f] != "1" {
+			m = append(m, f)
+		}
+	}
+	if ml, err := strconv.Atoi(strings.TrimSpace(row["modify_leads"])); err != nil || ml < 1 || ml > 4 {
+		m = append(m, "modify_leads")
+	}
+	fns := strings.Fields(row["api_allowed_functions"])
+	all := false
+	have := map[string]bool{}
+	for _, f := range fns {
+		all = all || f == "ALL_FUNCTIONS"
+		have[f] = true
+	}
+	if !all {
+		for _, f := range viciAPIFunctions {
+			if !have[f] {
+				m = append(m, "función API "+f)
+			}
+		}
+	}
+	return m
+}
+
+// linkAsks is what the planner wants probed on each box for a config.
+func linkAsks(c pbx.LinkConfig) (pbx.ViciAsk, pbx.LinkAsk) {
+	va := pbx.ViciAsk{Site: c.Site, PBXVoiceIP: c.PBXVoiceIP}
+	pa := pbx.LinkAsk{Site: c.Site, ViciVoiceIP: c.ViciVoiceIP}
+	dest := c.Queue
+	if c.Dest == "ringgroup" {
+		dest, pa.RingGroup = c.RingGroup, c.RingGroup
+	}
+	if c.Site != "" {
+		va.Probes = []string{"9" + c.Site + "23456789", "9" + c.Site + "55551234"}
+		if dest != "" {
+			va.Probes = append(va.Probes, "8888"+c.Site+dest)
+		}
+	}
+	return va, pa
+}
+
+// ---- reads ----
+
+// readBoth reads both boxes in parallel, each with its own timeout.
+func readBoth(ctx context.Context, p pbx.Profile, sec pbx.Secrets, v pbx.ViciProfile, vsec pbx.ViciSecrets, va pbx.ViciAsk, pa pbx.LinkAsk) (pbx.ViciState, pbx.LinkPBXState, error) {
+	var (
+		vs         pbx.ViciState
+		ps         pbx.LinkPBXState
+		verr, perr error
+		wg         sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		c, cancel := context.WithTimeout(ctx, linkReadTimeout)
+		defer cancel()
+		vs, verr = pbx.ReadViciState(c, v, vsec, va)
+	}()
+	go func() {
+		defer wg.Done()
+		c, cancel := context.WithTimeout(ctx, linkReadTimeout)
+		defer cancel()
+		ps, perr = pbx.ReadLinkPBXState(c, p, sec, pa)
+	}()
+	wg.Wait()
+	if verr != nil {
+		return vs, ps, errors.New(pbx.Describe(verr))
+	}
+	if perr != nil {
+		return vs, ps, errors.New(pbx.Describe(perr))
+	}
+	return vs, ps, nil
+}
+
+// linkedVici is the Vici the PBX profile is linked to, or "".
+func (s *ViciLinkService) linkedVici(p pbx.Profile) string {
+	s.profiles.mu.Lock()
+	defer s.profiles.mu.Unlock()
+	if cur, ok := s.profiles.store.Get(p.ID); ok {
+		return cur.Vici
+	}
+	return ""
+}
+
+func (s *ViciLinkService) vicis() []pbx.ViciProfile {
+	s.profiles.mu.Lock()
+	defer s.profiles.mu.Unlock()
+	return append([]pbx.ViciProfile{}, s.profiles.store.Vicis()...)
+}
+
+func (s *ViciLinkService) State(viciID string) (LinkView, error) {
+	p, sec, err := s.profiles.active()
+	if err != nil {
+		return LinkView{}, err
+	}
+	p.Vici = s.linkedVici(p)
+	view := LinkView{Vicis: s.vicis(), ViciID: viciID}
+	if view.ViciID == "" {
+		view.ViciID = p.Vici
+	}
+	if view.ViciID == "" {
+		return view, nil // nothing chosen yet: the form only lists the servers
+	}
+	v, vsec, err := s.profiles.vici(view.ViciID)
+	if err != nil {
+		return LinkView{}, err
+	}
+	ctx := context.Background()
+	vs, ps, err := readBoth(ctx, p, sec, v, vsec,
+		pbx.ViciAsk{PBXVoiceIP: ipOf(p.VoiceIP, p.Host)}, pbx.LinkAsk{ViciVoiceIP: ipOf(v.VoiceIP, v.Host)})
+	if err != nil {
+		return LinkView{}, err
+	}
+	view.PBX, view.Vici, view.NTPOffered = ps, vs, ntpOffered(ps)
+	pbxIP := proposeVoiceIP(p.VoiceIP, ps.RouteSrc, ps.Addrs)
+	viciIP := proposeVoiceIP(v.VoiceIP, vs.RouteSrc, vs.Addrs)
+	view.DestAuto = "ringgroup"
+	if ps.HasCC {
+		view.DestAuto = "queue"
+	}
+	view.Distinct = true
+	for _, a := range ps.Addrs {
+		for _, b := range vs.Addrs {
+			view.Distinct = view.Distinct && a != b
+		}
+	}
+	if site, ok := pbx.LinkedSite(vs, pbxIP); ok {
+		view.Linked, view.Site = true, site
+		if c, ok := pbx.InstalledConfig(vs, ps, site); ok {
+			view.Config = c
+		}
+	}
+	if view.Config.Site == "" { // not linked, or the installed carrier does not parse: the defaults
+		view.Config = pbx.DefaultLinkConfig()
+		view.Config.Dest = view.DestAuto
+		view.Config.Site = view.Site
+		if !view.Linked {
+			if view.Config.Site = pbx.NextSiteCode(vs); view.Config.Site == "" {
+				view.NoSite = "no hay un código de sitio libre (10 a 99) en el ViciDial"
+			}
+		}
+	}
+	view.Config.ViciID = view.ViciID
+	if view.Config.PBXVoiceIP == "" {
+		view.Config.PBXVoiceIP = pbxIP
+	}
+	if view.Config.ViciVoiceIP == "" {
+		view.Config.ViciVoiceIP = viciIP
+	}
+	return view, nil
+}
+
+func (s *ViciLinkService) PreviewInstall(c pbx.LinkConfig, testNumber string) (LinkPreview, error) {
+	p, sec, err := s.profiles.active()
+	if err != nil {
+		return LinkPreview{}, err
+	}
+	if c.ViciID == "" {
+		return LinkPreview{}, errors.New("elija el servidor ViciDial")
+	}
+	if cur := s.linkedVici(p); cur != "" && cur != c.ViciID {
+		return LinkPreview{}, errors.New("la PBX ya está enlazada a otro ViciDial: use Quitar primero")
+	}
+	v, vsec, err := s.profiles.vici(c.ViciID)
+	if err != nil {
+		return LinkPreview{}, err
+	}
+	c.PBXName, c.ViciName = p.Name, v.Name
+	if err := c.Validate(); err != nil {
+		return LinkPreview{}, err
+	}
+	if err := pbx.CheckDialNumber(testNumber); err != nil { // the test number alone, before the prefix
+		return LinkPreview{}, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), linkApplyTimeout)
+	defer cancel()
+	rctx, rcancel := context.WithTimeout(ctx, linkReadTimeout)
+	defer rcancel()
+	route, err := pbx.RouteCheck(rctx, p, sec, c.Prefix+testNumber)
+	if err != nil {
+		return LinkPreview{}, errors.New(pbx.Describe(err))
+	}
+	row, err := pbx.ReadViciUserRights(rctx, v, vsec)
+	if err != nil {
+		return LinkPreview{}, errors.New(pbx.Describe(err))
+	}
+	if m := missingViciRights(row); len(m) > 0 {
+		return LinkPreview{}, errors.New("el usuario web del ViciDial no tiene permisos: " + strings.Join(m, ", "))
+	}
+	va, pa := linkAsks(c)
+	vs, ps, err := readBoth(ctx, p, sec, v, vsec, va, pa)
+	if err != nil {
+		return LinkPreview{}, err
+	}
+	plan, err := pbx.PlanLink(vs, ps, c)
+	if err != nil {
+		return LinkPreview{}, err
+	}
+	return s.keep(p.ID, v.ID, plan, route), nil
+}
+
+func (s *ViciLinkService) PreviewRemove() (LinkPreview, error) {
+	p, sec, err := s.profiles.active()
+	if err != nil {
+		return LinkPreview{}, err
+	}
+	viciID := s.linkedVici(p)
+	if viciID == "" {
+		return LinkPreview{}, errors.New("la PBX no está enlazada a ningún ViciDial")
+	}
+	v, vsec, err := s.profiles.vici(viciID)
+	if err != nil {
+		return LinkPreview{}, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), linkApplyTimeout)
+	defer cancel()
+	plan, err := s.planRemove(ctx, p, sec, v, vsec)
+	if err != nil {
+		return LinkPreview{}, err
+	}
+	return s.keep(p.ID, v.ID, plan, ""), nil
+}
+
+// planRemove reads both boxes and plans Quitar for the site whose carrier serves this PBX.
+func (s *ViciLinkService) planRemove(ctx context.Context, p pbx.Profile, sec pbx.Secrets, v pbx.ViciProfile, vsec pbx.ViciSecrets) (pbx.LinkPlan, error) {
+	pbxIP := ipOf(p.VoiceIP, p.Host)
+	vs, ps, err := readBoth(ctx, p, sec, v, vsec, pbx.ViciAsk{PBXVoiceIP: pbxIP}, pbx.LinkAsk{ViciVoiceIP: ipOf(v.VoiceIP, v.Host)})
+	if err != nil {
+		return pbx.LinkPlan{}, err
+	}
+	site, ok := pbx.LinkedSite(vs, proposeVoiceIP(p.VoiceIP, ps.RouteSrc, ps.Addrs))
+	if !ok {
+		return pbx.LinkPlan{}, errors.New("no hay un enlace instalado entre esta PBX y ese ViciDial")
+	}
+	return pbx.PlanUnlink(vs, ps, site)
+}
+
+// keep stores the preview Apply will run and counts its lines.
+func (s *ViciLinkService) keep(profileID, viciID string, plan pbx.LinkPlan, route string) LinkPreview {
+	s.mu.Lock()
+	s.last = &linkRun{profileID: profileID, viciID: viciID, plan: plan}
+	s.mu.Unlock()
+	pv := LinkPreview{Plan: plan, Route: route}
+	for _, st := range plan.Steps {
+		switch st.Status {
+		case pbx.CbNew:
+			pv.New++
+		case pbx.CbSkip:
+			pv.Skip++
+		case pbx.CbBlocked:
+			pv.Blocked++
+		}
+	}
+	return pv
+}
+
+// take returns the stored preview and clears it, so two Apply calls cannot both run it.
+func (s *ViciLinkService) take() *linkRun {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run := s.last
+	s.last = nil
+	return run
+}
+
+func (s *ViciLinkService) Apply() (LinkResult, error) {
+	p, sec, err := s.profiles.active()
+	if err != nil {
+		return LinkResult{}, err
+	}
+	run := s.take() // claimed once: any refusal from here on needs a new preview
+	if run == nil {
+		return LinkResult{}, checkLinkRun(nil, p.ID, "")
+	}
+	if err := checkLinkRun(run, p.ID, run.viciID); err != nil {
+		return LinkResult{}, err
+	}
+	if cur := s.linkedVici(p); cur != "" && cur != run.viciID {
+		return LinkResult{}, errors.New("la PBX ya está enlazada a otro ViciDial: use Quitar primero")
+	}
+	v, vsec, err := s.profiles.vici(run.viciID)
+	if err != nil {
+		return LinkResult{}, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), linkApplyTimeout)
+	defer cancel()
+	// Re-plan against a fresh read: write exactly what was previewed, or nothing.
+	plan, err := s.replan(ctx, p, sec, v, vsec, run.plan)
+	if err != nil || !sameLinkSteps(run.plan, plan) {
+		return LinkResult{}, errLinkChanged
+	}
+	c := plan.Config
+	if !plan.Remove {
+		if err := s.profiles.linkPBX(p.ID, v.ID, c.PBXVoiceIP, c.ViciVoiceIP); err != nil {
+			return LinkResult{}, err
+		}
+	}
+	cp, err := pbx.OpenPortalSession(ctx, p, sec)
+	if err != nil {
+		return LinkResult{}, errors.New(pbx.Describe(err))
+	}
+	defer cp.Close()
+	vw := pbx.OpenViciWriter(v, vsec)
+	folio, err := s.profiles.NextFolio()
+	if err != nil {
+		return LinkResult{}, err
+	}
+	progress := func(done int) { application.Get().Event.Emit("vicienlace:avance", done) }
+	steps := pbx.RunLink(ctx, plan, pbx.LinkStepRunner(p, sec, cp, vw, plan), progress)
+	vctx, vcancel := context.WithTimeout(context.Background(), linkReadTimeout) // a long run must not starve the read-back
+	defer vcancel()
+	va, pa := linkAsks(c)
+	va.Probes = nil
+	if after, aps, err := readBoth(vctx, p, sec, v, vsec, va, pa); err == nil {
+		steps = pbx.VerifyLink(plan, steps, after, aps)
+	} else {
+		for i := range steps {
+			if steps[i].Status == pbx.CbApplied {
+				steps[i].Status, steps[i].Error = pbx.CbFailed, "no se pudo verificar: "+err.Error()
+			}
+		}
+	}
+	res := LinkResult{Folio: folio, Steps: steps, Warnings: append(append([]string{}, plan.Warnings...), vw.Warnings...)}
+	for _, st := range steps {
+		switch st.Status {
+		case pbx.CbApplied:
+			res.Applied++
+		case pbx.CbSkipped:
+			res.Skipped++
+		case pbx.CbFailed:
+			res.Failed++
+		case pbx.CbNotRun:
+			res.NotRun++
+		}
+	}
+	return res, nil
+}
+
+// replan plans again, against a fresh read, what the preview planned.
+func (s *ViciLinkService) replan(ctx context.Context, p pbx.Profile, sec pbx.Secrets, v pbx.ViciProfile, vsec pbx.ViciSecrets, prev pbx.LinkPlan) (pbx.LinkPlan, error) {
+	if prev.Remove {
+		return s.planRemove(ctx, p, sec, v, vsec)
+	}
+	c := prev.Config
+	c.PBXName, c.ViciName = p.Name, v.Name
+	va, pa := linkAsks(c)
+	vs, ps, err := readBoth(ctx, p, sec, v, vsec, va, pa)
+	if err != nil {
+		return pbx.LinkPlan{}, err
+	}
+	return pbx.PlanLink(vs, ps, c)
+}
+
+// CheckPeers runs after the portal Apply: it polls both boxes until each sees the other's peer OK, up to 90 s.
+func (s *ViciLinkService) CheckPeers() ([]pbx.LinkStep, error) {
+	p, sec, err := s.profiles.active()
+	if err != nil {
+		return nil, err
+	}
+	p.Vici = s.linkedVici(p)
+	if p.Vici == "" {
+		return nil, errors.New("la PBX no está enlazada a ningún ViciDial")
+	}
+	v, vsec, err := s.profiles.vici(p.Vici)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), peerWait)
+	defer cancel()
+	pbxIP, viciIP := ipOf(p.VoiceIP, p.Host), ipOf(v.VoiceIP, v.Host)
+	var site string
+	for {
+		vs, ps, err := readBoth(ctx, p, sec, v, vsec, pbx.ViciAsk{Site: site, PBXVoiceIP: pbxIP}, pbx.LinkAsk{Site: site, ViciVoiceIP: viciIP})
+		if err != nil {
+			return nil, err
+		}
+		if site == "" {
+			var ok bool
+			if site, ok = pbx.LinkedSite(vs, pbxIP); !ok {
+				return nil, errors.New("no hay un enlace instalado entre esta PBX y ese ViciDial")
+			}
+			continue // read again, now asking for the site's peers
+		}
+		steps := pbx.PeerSteps(vs, ps, pbx.LinkConfig{Site: site, PBXVoiceIP: pbxIP, ViciVoiceIP: viciIP})
+		if steps[0].Status == pbx.CbApplied && steps[1].Status == pbx.CbApplied {
+			return steps, nil
+		}
+		select {
+		case <-ctx.Done():
+			return steps, nil
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+func (s *ViciLinkService) ApplyPortal() (string, error) { return s.profiles.ApplyPortal() }
+
+func (s *ViciLinkService) PendingPortalChanges() (bool, error) {
+	return s.profiles.PendingPortalChanges()
+}
