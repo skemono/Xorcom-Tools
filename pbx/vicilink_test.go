@@ -1566,23 +1566,46 @@ func replyJSON(t *testing.T, html, text string) string {
 	return string(b)
 }
 
+const trunkAddForm = `<form id="trunks_form"><input type="radio" name="technology" value="sip" checked><input type="radio" name="technology" value="iax">` +
+	`<input name="description" value=""><input name="profile_id" value="1"><select name="class_of_service_id"><option value="3" selected>x</option></select>` +
+	`<input type="hidden" name="cos_id_current" value="3"><input name="ringtimer" value="120"><input name="music_group_id" value="1">` +
+	`<select name="sip_codecs[]" multiple><option value="alaw" selected>a</option><option value="ulaw" selected>u</option></select>` +
+	`<input name="overwrite_cid" value="no"><input name="did_header" value="default"><input name="dial_profile_id" value="2">` +
+	`<input name="dtmfmode" value="auto"><input name="outgoing_username" value=""><input name="outgoing_host" value=""><input name="outgoing_port" value="">` +
+	`<input name="outgoing_insecure" value=""><input type="checkbox" name="outgoing_trunk" checked><input type="checkbox" name="outgoing_qualify" value="yes" checked>` +
+	`<input type="checkbox" name="incoming_trunk" value="1" checked><input type="checkbox" name="register_flag" value="yes" checked>` +
+	`<input name="class" value="trunks"><input name="method" value="put"><input name="mode" value="add"></form>`
+
 func TestPortalCreateViciTrunk(t *testing.T) {
-	srv, calls := recPortal(t, "success")
+	srv, calls := recPortalReplies(t, replyJSON(t, trunkAddForm, ""), replyJSON(t, "", "ok"))
 	cp := openFake(t, srv)
 	c := carrierCfg()
 	c.ViciName = "42"
 	if err := cp.createViciTrunk(context.Background(), c); err != nil {
 		t.Fatal(err)
 	}
+	wantFields(t, (*calls)[0], [][2]string{{"class", "trunks"}, {"method", "getContent"}, {"mode", "add"}, {"data", "0"}, {"baseurl", srv.URL}})
+	// everything as served, F-04's fields set, one codec, no register_flag
 	wantFields(t, lastCall(t, calls), [][2]string{{"technology", "sip"}, {"description", "ViciDIAL 42"}, {"profile_id", "1"},
-		{"class_of_service_id", "10"}, {"ringtimer", "120"}, {"music_group_id", "1"}, {"sip_codecs[]", "ulaw"}, {"dtmfmode", "rfc2833"},
+		{"class_of_service_id", "10"}, {"cos_id_current", "3"}, {"ringtimer", "120"}, {"music_group_id", "1"},
+		{"overwrite_cid", "no"}, {"did_header", "default"}, {"dial_profile_id", "2"}, {"dtmfmode", "rfc2833"},
 		{"outgoing_username", "vicidial42"}, {"outgoing_host", "10.0.0.1"}, {"outgoing_port", "5060"}, {"outgoing_insecure", "port,invite"},
-		{"outgoing_trunk", "1"}, {"outgoing_qualify", "1"}, {"incoming_trunk", "1"}, {"incoming_qualify", "1"},
-		{"class", "trunks"}, {"method", "put"}, {"mode", "add"}, {"baseurl", srv.URL}})
+		{"outgoing_trunk", "on"}, {"outgoing_qualify", "yes"}, {"incoming_trunk", "1"},
+		{"class", "trunks"}, {"method", "put"}, {"mode", "add"}, {"sip_codecs[]", "ulaw"}, {"baseurl", srv.URL}})
+	srv, calls = recPortalReplies(t, replyJSON(t, "<form id=\"trunks_form\"><input name=\"x\"></form>", ""))
+	if err := openFake(t, srv).createViciTrunk(context.Background(), c); err == nil || len(*calls) != 1 {
+		t.Fatalf("an unexpected form is never saved: %v", err)
+	}
 }
 
+const rgAddForm = `<form id="ring_group_form"><input name="extension" value=""><input name="description" value="">` +
+	`<select name="list[]" multiple><option value="47">x</option></select><select name="strategy"><option value="ringall" selected>r</option></select>` +
+	`<input name="ringtime" value="30"><input name="music_group_id" value="2"><input name="ringback_sound_id" value="">` +
+	`<input name="prefix" value=""><input name="mod_dest" value=""><input name="destination_index" value="">` +
+	`<input name="class" value="ring_group"><input name="method" value="put"><input name="mode" value="add"></form>`
+
 func TestPortalCreateViciRingGroup(t *testing.T) {
-	srv, calls := recPortal(t, "success")
+	srv, calls := recPortalReplies(t, replyJSON(t, rgAddForm, ""))
 	cp := openFake(t, srv)
 	c := carrierCfg()
 	for _, moh := range []bool{false, true} {
@@ -1594,9 +1617,10 @@ func TestPortalCreateViciRingGroup(t *testing.T) {
 		if moh {
 			back = "1"
 		}
-		wantFields(t, lastCall(t, calls), [][2]string{{"extension", "8100"}, {"description", "ViciDIAL 42"}, {"list[]", "10"}, {"list[]", "11"},
-			{"strategy", "ringall"}, {"ringtime", "25"}, {"music_group_id", "1"}, {"ringback_sound_id", back},
-			{"mod_dest", "24"}, {"destination_index", "1"}, {"class", "ring_group"}, {"method", "put"}, {"mode", "add"}, {"baseurl", srv.URL}})
+		wantFields(t, (*calls)[len(*calls)-2], [][2]string{{"class", "ring_group"}, {"method", "getContent"}, {"mode", "add"}, {"data", "0"}, {"baseurl", srv.URL}})
+		wantFields(t, lastCall(t, calls), [][2]string{{"extension", "8100"}, {"description", "ViciDIAL 42"}, {"strategy", "ringall"},
+			{"ringtime", "25"}, {"music_group_id", "2"}, {"ringback_sound_id", back}, {"prefix", ""}, {"mod_dest", "24"}, {"destination_index", "1"},
+			{"class", "ring_group"}, {"method", "put"}, {"mode", "add"}, {"list[]", "10"}, {"list[]", "11"}, {"baseurl", srv.URL}})
 	}
 }
 
@@ -1651,7 +1675,7 @@ func TestPortalEditRingGroupGuard(t *testing.T) {
 	cp := &PortalSession{p: objPBX(t, &rg, &members, &script), sec: Secrets{SSH: "pw"}}
 	ctx := context.Background()
 	allowed := []string{"ringtime", "extension", "ringback_sound_id", "table:ombu_ring_group_members"}
-	err := cp.guardObject(ctx, "ombu_ring_groups", "ring_group_id", 1, "el grupo 8100", allowed, func() error {
+	err := cp.guardObject(ctx, "ombu_ring_groups", "ring_group_id", 1, "el grupo", "grupos", "el grupo 8100", allowed, func() error {
 		rg = "ring_group_id\textension\tringtime\tstrategy\n1\t8100\t25\tringall\n"
 		members = "ring_group_id\textension_id\n1\t10\n1\t11\n"
 		return nil
@@ -1662,7 +1686,7 @@ func TestPortalEditRingGroupGuard(t *testing.T) {
 	if !strings.Contains(script, "SELECT * FROM `ombu_ring_group_members` WHERE ring_group_id = 1;") || !strings.Contains(script, "FROM `ombu_ring_groups` WHERE ring_group_id = 1") {
 		t.Fatalf("the object row and its tables come in one script: %s", script)
 	}
-	err = cp.guardObject(ctx, "ombu_ring_groups", "ring_group_id", 1, "el grupo 8100", allowed, func() error {
+	err = cp.guardObject(ctx, "ombu_ring_groups", "ring_group_id", 1, "el grupo", "grupos", "el grupo 8100", allowed, func() error {
 		rg = "ring_group_id\textension\tringtime\tstrategy\n1\t8100\t25\tone_by_one\n"
 		return nil
 	})
@@ -1679,7 +1703,7 @@ func TestPortalWhitelists(t *testing.T) {
 	ctx := context.Background()
 	srv, calls := recPortalReplies(t, replyJSON(t, intr, ""), replyJSON(t, "", "Configuration has been updated and activated."))
 	cp := openFake(t, srv)
-	if err := cp.setIntrusion(ctx, "10.0.0.1", true); err != nil {
+	if err := cp.setIntrusion(ctx, "10.0.0.1", true, []string{"10.0.0.9"}); err != nil {
 		t.Fatal(err)
 	}
 	wantFields(t, (*calls)[0], [][2]string{{"class", "intrusion_detection"}, {"method", "getContent"}, {"mode", "add"}, {"data", "0"}, {"baseurl", srv.URL}})
@@ -1688,10 +1712,10 @@ func TestPortalWhitelists(t *testing.T) {
 	// already listed: nothing is saved; delete drops that host's rows only
 	srv, calls = recPortalReplies(t, replyJSON(t, intr, ""), replyJSON(t, intr, ""), replyJSON(t, "", "Configuration has been updated and activated."))
 	cp = openFake(t, srv)
-	if err := cp.setIntrusion(ctx, "10.0.0.9", true); err != nil || len(*calls) != 1 {
+	if err := cp.setIntrusion(ctx, "10.0.0.9", true, nil); err != nil || len(*calls) != 1 {
 		t.Fatalf("an existing host is not added again: %v, %d requests", err, len(*calls))
 	}
-	if err := cp.setIntrusion(ctx, "10.0.0.9", false); err != nil {
+	if err := cp.setIntrusion(ctx, "10.0.0.9", false, []string{"10.0.0.9"}); err != nil {
 		t.Fatal(err)
 	}
 	wantFields(t, lastCall(t, calls), [][2]string{{"enabled", "1"}, {"maxretry", "5"},
@@ -1703,7 +1727,7 @@ func TestPortalWhitelists(t *testing.T) {
 		`<input name="class" value="firewall"><input name="method" value="put"><input name="mode" value="add"></form>`
 	srv, calls = recPortalReplies(t, replyJSON(t, fw, ""), replyJSON(t, "", "Configuration has been applied"))
 	cp = openFake(t, srv)
-	if err := cp.setFirewall(ctx, "10.0.0.7", true); err != nil {
+	if err := cp.setFirewall(ctx, "10.0.0.7", true, []XWhite{{Host: "10.0.0.5", Description: "otro"}, {Host: "10.0.0.1", Description: "Utilidades XORCOM F-04"}}); err != nil {
 		t.Fatal(err)
 	}
 	wantFields(t, (*calls)[0], [][2]string{{"class", "firewall"}, {"method", "getContent"}, {"mode", "add"}, {"data", "0"}, {"baseurl", srv.URL}})
@@ -1714,16 +1738,22 @@ func TestPortalWhitelists(t *testing.T) {
 		{"firewall_whitelist_id[]", ""}, {"whitelist_host[]", "10.0.0.7"}, {"whitelist_description[]", "Utilidades XORCOM F-04"}, {"baseurl", srv.URL}})
 	srv, calls = recPortalReplies(t, replyJSON(t, fw, ""), replyJSON(t, "", "Configuration has been applied"))
 	cp = openFake(t, srv)
-	if err := cp.setFirewall(ctx, "10.0.0.1", false); err != nil {
+	if err := cp.setFirewall(ctx, "10.0.0.1", false, []XWhite{{Host: "10.0.0.5", Description: "otro"}, {Host: "10.0.0.1", Description: "Utilidades XORCOM F-04"}}); err != nil {
 		t.Fatal(err)
 	}
 	wantFields(t, lastCall(t, calls), [][2]string{{"enabled", "1"}, {"rules[0]", "x"},
 		{"firewall_whitelist_id[]", "3"}, {"whitelist_host[]", "10.0.0.5"}, {"whitelist_description[]", "otro"},
 		{"class", "firewall"}, {"method", "put"}, {"mode", "add"}, {"baseurl", srv.URL}})
-	// the portal says something else: the step fails
-	srv, _ = recPortalReplies(t, replyJSON(t, fw, ""), replyJSON(t, "", "Nada"))
-	if err := openFake(t, srv).setFirewall(ctx, "10.0.0.7", true); err == nil {
-		t.Fatal("an unexpected reply must fail the step")
+	// the fetched form lacks a row the PBX has: nothing is posted (the post would delete that row)
+	srv, calls = recPortalReplies(t, replyJSON(t, fw, ""), replyJSON(t, "", "x"))
+	if err := openFake(t, srv).setFirewall(ctx, "10.0.0.7", true, []XWhite{{Host: "10.0.0.2", Description: "x"}}); err == nil ||
+		!strings.Contains(err.Error(), "no devolvió la lista completa") || len(*calls) != 1 {
+		t.Fatalf("firewall: %v, %d requests", err, len(*calls))
+	}
+	srv, calls = recPortalReplies(t, replyJSON(t, intr, ""), replyJSON(t, "", "x"))
+	if err := openFake(t, srv).setIntrusion(ctx, "10.0.0.7", true, []string{"10.0.0.9", "10.0.0.3"}); err == nil ||
+		!strings.Contains(err.Error(), "no devolvió la lista completa") || len(*calls) != 1 {
+		t.Fatalf("intrusion: %v, %d requests", err, len(*calls))
 	}
 }
 
@@ -1779,11 +1809,12 @@ func TestPBXNTPInstallWarnsWithCalls(t *testing.T) {
 }
 
 func TestLinkStepRunnerRoutes(t *testing.T) {
-	var script string
+	var script, ntp string
+	ntp = "STEP -42\nBUSY\n"
 	addr, fp := fakeSSH(t, func(cmd string, in []byte) (string, string, int) {
 		if strings.Contains(string(in), "chronyc waitsync") {
 			script = string(in)
-			return "STEP 0\n", "", 0
+			return ntp, "", 0
 		}
 		return cannedLink(""), "", 0
 	})
@@ -1799,26 +1830,80 @@ func TestLinkStepRunnerRoutes(t *testing.T) {
 	if err := run(ctx, LinkStep{Kind: LkPBXNTP, Box: "pbx", Action: ActCreate}); err != nil || !strings.Contains(script, "chronyc waitsync") {
 		t.Fatalf("a pbx NTP step runs the script: %v", err)
 	}
+	if len(vw.Warnings) != 1 || !strings.Contains(vw.Warnings[0], "retrocedió 42 s") {
+		t.Fatalf("the NTP warning reaches the writer: %v", vw.Warnings)
+	}
 	if err := run(ctx, LinkStep{Kind: LkCarrier, Box: "vici", Action: ActCreate}); err == nil || !strings.Contains(err.Error(), "texto del carrier") {
 		t.Fatalf("a vici step goes to the ViciWriter: %v", err)
 	}
 	if err := run(ctx, LinkStep{Kind: "otro"}); err == nil || !strings.Contains(err.Error(), "paso desconocido") {
 		t.Fatalf("an unknown kind: %v", err)
 	}
+	nilVW := LinkStepRunner(p, Secrets{SSH: "pw"}, cp, nil, LinkPlan{Config: c})
+	for _, k := range []string{LkCarrier, LkPBXNTP} {
+		if err := nilVW(ctx, LinkStep{Kind: k, Action: ActCreate}); err == nil {
+			t.Errorf("%s without a ViciWriter must fail, not crash", k)
+		}
+	}
+	if err := LinkStepRunner(p, Secrets{SSH: "pw"}, nil, vw, LinkPlan{Config: c})(ctx, LinkStep{Kind: LkTrunk}); err == nil {
+		t.Error("a portal step without a session must fail")
+	}
 	if len(*calls) != 0 {
 		t.Fatalf("none of those touch the portal: %v", *calls)
 	}
-	// a ring group edit reads the state for ids: the trunk is not F-04's to create twice, the group is edited
-	c.Site = "42"
-	run = LinkStepRunner(p, Secrets{SSH: "pw"}, cp, vw, LinkPlan{Config: c})
-	if err := run(ctx, LinkStep{Kind: LkTrunk, Box: "pbx", Action: ActRemove}); err != nil {
+
+	// Quitar knows only the site: the host comes from the step, the ring group from its description
+	only := LinkStepRunner(p, Secrets{SSH: "pw"}, cp, vw, LinkPlan{Config: LinkConfig{Site: "42"}})
+	if err := only(ctx, LinkStep{Kind: LkTrunk, Box: "pbx", Action: ActRemove, Before: "hacia 10.0.0.1"}); err != nil {
 		t.Fatal(err)
 	}
-	wantFields(t, (*calls)[0], [][2]string{{"class", "trunks"}, {"method", "delete"}, {"mode", "delete"}, {"data", "4"}, {"baseurl", srv.URL}})
+	wantFields(t, lastCall(t, calls), [][2]string{{"class", "trunks"}, {"method", "delete"}, {"mode", "delete"}, {"data", "4"}, {"baseurl", srv.URL}})
+	if err := only(ctx, LinkStep{Kind: LkRingGroup, Box: "pbx", Action: ActRemove, Before: "8100"}); err != nil {
+		t.Fatal(err)
+	}
+	wantFields(t, lastCall(t, calls), [][2]string{{"class", "ring_group"}, {"method", "delete"}, {"mode", "delete"}, {"data", "1"}, {"baseurl", srv.URL}})
+	if err := only(ctx, LinkStep{Kind: LkTrunk, Box: "pbx", Action: ActRemove, Before: "hacia 10.0.0.77"}); err != nil || len(*calls) != 2 {
+		t.Fatalf("a trunk of another host is not F-04's: %v, %d requests", err, len(*calls))
+	}
+	// whitelists: the form comes from the portal, the existing rows from the PBX state
+	fw := `<form id="firewall_form"><input name="enabled" value="1">` +
+		`<input name="firewall_whitelist_id[]" value="3"><input name="whitelist_host[]" value="10.0.0.1"><input name="whitelist_description[]" value="Utilidades XORCOM F-04">` +
+		`<input name="class" value="firewall"><input name="method" value="put"><input name="mode" value="add"></form>`
+	srv2, calls2 := recPortalReplies(t, replyJSON(t, fw, ""))
+	only2 := LinkStepRunner(p, Secrets{SSH: "pw"}, openFake(t, srv2), vw, LinkPlan{Config: LinkConfig{Site: "42"}})
+	if err := only2(ctx, LinkStep{Kind: LkFirewall, Box: "pbx", Action: ActRemove, Before: "10.0.0.1"}); err != nil {
+		t.Fatal(err)
+	}
+	wantFields(t, lastCall(t, calls2), [][2]string{{"enabled", "1"}, {"class", "firewall"}, {"method", "put"}, {"mode", "add"}, {"baseurl", srv2.URL}})
+	// the PBX has an intrusion row (10.0.0.9) that the served form lacks: nothing is posted
+	intr := `<form id="intrusion_detection_form"><input name="enabled" value="1"><input name="intrusion[0][host]" value="10.0.0.1"></form>`
+	srv3, calls3 := recPortalReplies(t, replyJSON(t, intr, ""))
+	only3 := LinkStepRunner(p, Secrets{SSH: "pw"}, openFake(t, srv3), vw, LinkPlan{Config: c})
+	if err := only3(ctx, LinkStep{Kind: LkIntrusion, Box: "pbx", Action: ActCreate}); err == nil || len(*calls3) != 1 {
+		t.Fatalf("an incomplete list is refused: %v, %d requests", err, len(*calls3))
+	}
 	c.Members = []string{"9999"}
 	run = LinkStepRunner(p, Secrets{SSH: "pw"}, cp, vw, LinkPlan{Config: c})
 	if err := run(ctx, LinkStep{Kind: LkRingGroup, Box: "pbx", Action: ActCreate}); err == nil || !strings.Contains(err.Error(), "9999") {
 		t.Fatalf("a member that is no extension must stop the step: %v", err)
+	}
+}
+
+func TestObjectGuardHidesSecrets(t *testing.T) {
+	secret := "OLDSECRET"
+	addr, fp := fakeSSH(t, func(cmd string, in []byte) (string, string, int) {
+		if cmd == mysqlCmd {
+			return "t\tpk\nombu_sip_trunks\ttrunk_id\n", "", 0
+		}
+		return "@@f03 obj\ntrunk_id\tdescription\n4\tx\n@@f03 table ombu_sip_trunks\ntrunk_id\toutgoing_secret\n4\t" + secret + "\n", "", 0
+	})
+	cp := &PortalSession{p: sshProfile(t, addr, fp), sec: Secrets{SSH: "pw"}}
+	err := cp.guardObject(context.Background(), "ombu_trunks", "trunk_id", 4, "la troncal", "troncales", "la troncal x", []string{"description"}, func() error {
+		secret = "NEWSECRET"
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "outgoing_secret") || strings.Contains(err.Error(), "SECRET") {
+		t.Fatalf("the changed column is named, its value never: %v", err)
 	}
 }
 

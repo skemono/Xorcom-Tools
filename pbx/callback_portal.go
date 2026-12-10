@@ -2,6 +2,8 @@ package pbx
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,29 +75,43 @@ func keyedTablesSQL(key string, exclude []string) string {
 		"GROUP BY q.table_name ORDER BY q.table_name;"
 }
 
+var reSecretCol = regexp.MustCompile(`(?i)secret|password|register`)
+
+// maskSecrets replaces the value of every secret-looking column with a short hash: a change still shows,
+// the value never does.
+func maskSecrets(r map[string]string) {
+	for k, v := range r {
+		if reSecretCol.MatchString(k) && v != "" {
+			h := sha256.Sum256([]byte(v))
+			r[k] = "#" + hex.EncodeToString(h[:4])
+		}
+	}
+}
+
 // keyedRows reads, in one SSH script, the head sections (name, SQL) and every table with a key column
 // holding id, except those in exclude. It returns those tables' rows as "table:<name>#<n>" (sorted, so
 // the order does not matter) and the raw head sections by name. A single-column primary key named *_id
-// is left out of each row: the portal may renumber those rows on a save without changing them.
-func keyedRows(ctx context.Context, p Profile, sec Secrets, key string, id int, exclude []string, head ...[2]string) (map[string]string, map[string]string, error) {
+// is left out of each row: the portal may renumber those rows on a save without changing them. Secret
+// columns are hashed (maskSecrets). what and tables are Spanish nouns for the errors ("la cola", "colas").
+func keyedRows(ctx context.Context, p Profile, sec Secrets, key string, id int, exclude []string, what, tables string, head ...[2]string) (map[string]string, map[string]string, error) {
 	for _, n := range append([]string{key}, exclude...) {
 		if !reTableName.MatchString(n) {
 			return nil, nil, fmt.Errorf("identificador inesperado «%s»", n)
 		}
 	}
-	tables, err := MySQL(ctx, p, sec, keyedTablesSQL(key, exclude))
+	found, err := MySQL(ctx, p, sec, keyedTablesSQL(key, exclude))
 	if err != nil {
 		return nil, nil, err
 	}
 	var b strings.Builder
-	need := make([]string, 0, len(head)+len(tables))
+	need := make([]string, 0, len(head)+len(found))
 	for _, h := range head {
 		sqlSection(&b, h[0], h[1])
 		need = append(need, h[0])
 	}
-	for _, t := range tables {
+	for _, t := range found {
 		if !reTableName.MatchString(t["t"]) {
-			return nil, nil, fmt.Errorf("la PBX tiene una tabla con un nombre inesperado «%s»", t["t"])
+			return nil, nil, fmt.Errorf("la PBX tiene una tabla de %s con un nombre inesperado «%s»", tables, t["t"])
 		}
 		sqlSection(&b, "table "+t["t"], fmt.Sprintf("SELECT * FROM `%s` WHERE %s = %d;", t["t"], key, id))
 		need = append(need, "table "+t["t"])
@@ -110,11 +126,11 @@ func keyedRows(ctx context.Context, p Profile, sec Secrets, key string, id int, 
 	}
 	for _, n := range need { // a cut-short answer must not look like "nothing there"
 		if _, ok := secs[n]; !ok {
-			return nil, nil, fmt.Errorf("respuesta incompleta de la PBX al leer %s %d", key, id)
+			return nil, nil, fmt.Errorf("respuesta incompleta de la PBX al leer %s %d", what, id)
 		}
 	}
 	snap := map[string]string{}
-	for _, t := range tables {
+	for _, t := range found {
 		skip := t["pk"]
 		if strings.Contains(skip, ",") || !strings.HasSuffix(skip, "_id") || skip == key {
 			skip = "" // a composite key or a non-id key is data
@@ -122,6 +138,7 @@ func keyedRows(ctx context.Context, p Profile, sec Secrets, key string, id int, 
 		var canon []string
 		for _, r := range parseBatch(secs["table "+t["t"]]) {
 			delete(r, skip)
+			maskSecrets(r)
 			cols := make([]string, 0, len(r))
 			for k, v := range r {
 				cols = append(cols, k+"="+strconv.Quote(v))
@@ -141,7 +158,7 @@ func keyedRows(ctx context.Context, p Profile, sec Secrets, key string, id int, 
 // row, its CUSTOM params ("param:<name>") and its rows in every other table with a queue_id column
 // ("table:<name>#<n>", sorted).
 func queueSnapshot(ctx context.Context, p Profile, sec Secrets, id int) (map[string]string, error) {
-	snap, secs, err := keyedRows(ctx, p, sec, "queue_id", id, []string{"ombu_queues", "ombu_queue_params"},
+	snap, secs, err := keyedRows(ctx, p, sec, "queue_id", id, []string{"ombu_queues", "ombu_queue_params"}, "la cola", "colas",
 		[2]string{"queue", fmt.Sprintf("SELECT * FROM ombu_queues WHERE queue_id = %d;", id)},
 		[2]string{"params", fmt.Sprintf("SELECT name, value FROM ombu_queue_params WHERE queue_id = %d;", id)})
 	if err != nil {

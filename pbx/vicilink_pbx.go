@@ -14,16 +14,17 @@ import (
 
 // objectSnapshot is the row of table (key = id) plus every row of every other table with that key column
 // ("table:<name>#<n>", sorted, see keyedRows), compared around a save.
-func objectSnapshot(ctx context.Context, p Profile, sec Secrets, table, key string, id int) (map[string]string, error) {
-	snap, secs, err := keyedRows(ctx, p, sec, key, id, []string{table},
+func objectSnapshot(ctx context.Context, p Profile, sec Secrets, table, key string, id int, what, tables string) (map[string]string, error) {
+	snap, secs, err := keyedRows(ctx, p, sec, key, id, []string{table}, what, tables,
 		[2]string{"obj", fmt.Sprintf("SELECT * FROM `%s` WHERE %s = %d;", table, key, id)})
 	if err != nil {
 		return nil, err
 	}
 	rows := parseBatch(secs["obj"])
 	if len(rows) != 1 {
-		return nil, fmt.Errorf("el objeto %d de %s no existe", id, table)
+		return nil, fmt.Errorf("%s %d ya no existe", what, id)
 	}
+	maskSecrets(rows[0])
 	for k, v := range rows[0] {
 		snap[k] = v
 	}
@@ -60,13 +61,13 @@ func snapChanges(before, after map[string]string, allowed []string) []string {
 
 // guardObject runs save on the object (table, key = id) and fails if it changed anything but allowed.
 // The portal has already saved by then, so the message says exactly what to undo by hand.
-func (cp *PortalSession) guardObject(ctx context.Context, table, key string, id int, label string, allowed []string, save func() error) error {
-	before, err := objectSnapshot(ctx, cp.p, cp.sec, table, key, id)
+func (cp *PortalSession) guardObject(ctx context.Context, table, key string, id int, what, tables, label string, allowed []string, save func() error) error {
+	before, err := objectSnapshot(ctx, cp.p, cp.sec, table, key, id, what, tables)
 	if err != nil {
 		return err
 	}
 	saveErr := save()
-	after, err := objectSnapshot(ctx, cp.p, cp.sec, table, key, id)
+	after, err := objectSnapshot(ctx, cp.p, cp.sec, table, key, id, what, tables)
 	if err != nil {
 		if saveErr != nil {
 			return fmt.Errorf("%w; además, no se pudo verificar %s después de guardar: %v", saveErr, label, err)
@@ -85,14 +86,25 @@ func (cp *PortalSession) guardObject(ctx context.Context, table, key string, id 
 
 // ---- trunk and ring group ----
 
-// createViciTrunk is the trunks_form add: SIP peer vicidial<S> (outgoing_username) to the Vici voice IP.
-// register_flag is left out (an unchecked toggle is absent); the portal needs an Apply afterwards.
+// createViciTrunk posts the served add form (every default and checkbox as the portal gives them) with
+// only F-04's fields set: SIP peer vicidial<S> (outgoing_username) to the Vici voice IP, ulaw, rfc2833,
+// no register_flag. The portal needs an Apply afterwards.
 func (cp *PortalSession) createViciTrunk(ctx context.Context, c LinkConfig) error {
-	_, err := cp.pt.call(ctx, [][2]string{{"technology", "sip"}, {"description", trunkDesc(c.ViciName)}, {"profile_id", "1"},
-		{"class_of_service_id", strconv.Itoa(c.CosID)}, {"ringtimer", "120"}, {"music_group_id", "1"}, {"sip_codecs[]", "ulaw"},
-		{"dtmfmode", "rfc2833"}, {"outgoing_username", "vicidial" + c.Site}, {"outgoing_host", c.ViciVoiceIP}, {"outgoing_port", "5060"},
-		{"outgoing_insecure", "port,invite"}, {"outgoing_trunk", "1"}, {"outgoing_qualify", "1"}, {"incoming_trunk", "1"}, {"incoming_qualify", "1"},
-		{"class", "trunks"}, {"method", "put"}, {"mode", "add"}})
+	f, err := cp.settingsForm(ctx, "trunks", "trunks_form")
+	if err != nil {
+		return err
+	}
+	if !hasField(f, "outgoing_username") {
+		return errors.New("el formulario de troncales del portal no es el esperado: no se guardó nada")
+	}
+	for _, kv := range [][2]string{{"technology", "sip"}, {"description", trunkDesc(c.ViciName)}, {"class_of_service_id", strconv.Itoa(c.CosID)},
+		{"outgoing_username", "vicidial" + c.Site}, {"outgoing_host", c.ViciVoiceIP}, {"outgoing_port", "5060"},
+		{"outgoing_insecure", "port,invite"}, {"dtmfmode", "rfc2833"}} {
+		f = setField(f, kv[0], kv[1])
+	}
+	f = dropFields(f, func(name string, _ int) bool { return name == "sip_codecs[]" || name == "register_flag" })
+	f = append(f, [2]string{"sip_codecs[]", "ulaw"})
+	_, err = cp.pt.call(ctx, setField(setField(setField(f, "class", "trunks"), "method", "put"), "mode", "add"))
 	return err
 }
 
@@ -140,14 +152,24 @@ func ringbackFor(moh bool, current string) string {
 	return "1"
 }
 
+// createViciRingGroup posts the served add form with F-04's fields set; music_group_id stays the form's default.
 func (cp *PortalSession) createViciRingGroup(ctx context.Context, c LinkConfig, memberIDs []string) error {
-	f := [][2]string{{"extension", c.RingGroup}, {"description", rgDesc(c.Site)}}
+	f, err := cp.settingsForm(ctx, "ring_group", "ring_group_form")
+	if err != nil {
+		return err
+	}
+	if !hasField(f, "extension") {
+		return errors.New("el formulario de grupos de timbrado del portal no es el esperado: no se guardó nada")
+	}
+	for _, kv := range [][2]string{{"extension", c.RingGroup}, {"description", rgDesc(c.Site)}, {"strategy", "ringall"},
+		{"ringtime", strconv.Itoa(c.RingTime)}, {"ringback_sound_id", ringbackFor(c.MoH, "")}, {"mod_dest", catTerminate}, {"destination_index", "1"}} {
+		f = setField(f, kv[0], kv[1])
+	}
+	f = dropFields(f, func(name string, _ int) bool { return name == "list[]" })
 	for _, m := range memberIDs {
 		f = append(f, [2]string{"list[]", m})
 	}
-	_, err := cp.pt.call(ctx, append(f, [][2]string{{"strategy", "ringall"}, {"ringtime", strconv.Itoa(c.RingTime)}, {"music_group_id", "1"},
-		{"ringback_sound_id", ringbackFor(c.MoH, "")}, {"mod_dest", catTerminate}, {"destination_index", "1"},
-		{"class", "ring_group"}, {"method", "put"}, {"mode", "add"}}...))
+	_, err = cp.pt.call(ctx, setField(setField(setField(f, "class", "ring_group"), "method", "put"), "mode", "add"))
 	return err
 }
 
@@ -205,9 +227,11 @@ func memberIDs(st LinkPBXState, nums []string) ([]string, error) {
 
 // ---- whitelists (applied at once by the portal, no Apply) ----
 
+var errIncompleteList = errors.New("la PBX no devolvió la lista completa: no se guardó nada")
+
 var reIntrusionRow = regexp.MustCompile(`^intrusion\[([0-9]+)\]\[(host|whitelist_enabled)\]$`)
 
-// settingsForm loads the one settings form of a class the way the portal menu does (pbx_request defaults:
+// settingsForm loads the served form (a settings page or an add form) of a class the way the portal menu does (pbx_request defaults:
 // getContent, mode add, data 0).
 func (cp *PortalSession) settingsForm(ctx context.Context, class, formID string) ([][2]string, error) {
 	r, err := cp.pt.request(ctx, class, "getContent", "add", "0")
@@ -217,34 +241,36 @@ func (cp *PortalSession) settingsForm(ctx context.Context, class, formID string)
 	return formFields(r.HTML, formID)
 }
 
-// saveSettings re-posts a settings form and demands the portal's own confirmation in the reply.
-func (cp *PortalSession) saveSettings(ctx context.Context, f [][2]string, class, ok string) error {
-	r, err := cp.pt.call(ctx, setField(setField(setField(f, "class", class), "method", "put"), "mode", "add"))
-	if err != nil {
-		return err
-	}
-	if !strings.Contains(strings.ToLower(r.Notification.Text), ok) {
-		return fmt.Errorf("el portal no confirmó el cambio (respondió «%s»)", r.Notification.Text)
-	}
-	return nil
+// saveSettings re-posts a settings form; the portal applies it at once, and a refusal fails the call.
+func (cp *PortalSession) saveSettings(ctx context.Context, f [][2]string, class string) error {
+	_, err := cp.pt.call(ctx, setField(setField(setField(f, "class", class), "method", "put"), "mode", "add"))
+	return err
 }
 
 // setIntrusion adds ip to (add) or removes it from the Intrusion Detection whitelist: the whole form is
 // re-posted with or without its row. Rows are matched by host: the portal renumbers them on every save.
-func (cp *PortalSession) setIntrusion(ctx context.Context, ip string, add bool) error {
+func (cp *PortalSession) setIntrusion(ctx context.Context, ip string, add bool, known []string) error {
 	f, err := cp.settingsForm(ctx, "intrusion_detection", "intrusion_detection_form")
 	if err != nil {
 		return err
 	}
 	f = dropFields(f, func(name string, _ int) bool { return strings.HasPrefix(name, "intrusion[{{row-count-placeholder}}]") })
-	next, rows := 0, []string(nil) // rows: the index of the row holding ip
+	next, rows, hosts := 0, []string(nil), []string(nil) // rows: the index of the row holding ip
 	for _, kv := range f {
 		if m := reIntrusionRow.FindStringSubmatch(kv[0]); m != nil {
 			n, _ := strconv.Atoi(m[1])
 			next = max(next, n+1)
-			if m[2] == "host" && kv[1] == ip {
-				rows = append(rows, m[1])
+			if m[2] == "host" {
+				hosts = append(hosts, kv[1])
+				if kv[1] == ip {
+					rows = append(rows, m[1])
+				}
 			}
+		}
+	}
+	for _, h := range known { // the post replaces every row: a form that lacks one would delete it
+		if !sliceHas(hosts, h) {
+			return errIncompleteList
 		}
 	}
 	switch {
@@ -259,7 +285,7 @@ func (cp *PortalSession) setIntrusion(ctx context.Context, ip string, add bool) 
 			return m != nil && sliceHas(rows, m[1])
 		})
 	}
-	return cp.saveSettings(ctx, f, "intrusion_detection", "has been updated")
+	return cp.saveSettings(ctx, f, "intrusion_detection")
 }
 
 func sliceHas(s []string, v string) bool {
@@ -272,7 +298,7 @@ func sliceHas(s []string, v string) bool {
 }
 
 // setFirewall adds ip to the firewall whitelist (described as F-04's) or removes F-04's own row for it.
-func (cp *PortalSession) setFirewall(ctx context.Context, ip string, add bool) error {
+func (cp *PortalSession) setFirewall(ctx context.Context, ip string, add bool, known []XWhite) error {
 	f, err := cp.settingsForm(ctx, "firewall", "firewall_form")
 	if err != nil {
 		return err
@@ -284,6 +310,15 @@ func (cp *PortalSession) setFirewall(ctx context.Context, ip string, add bool) e
 			hosts = append(hosts, kv[1])
 		case "whitelist_description[]":
 			descs = append(descs, kv[1])
+		}
+	}
+	for _, w := range known { // the post replaces rules, services and every row: a form that lacks one would delete it
+		in := false
+		for i, h := range hosts {
+			in = in || (h == w.Host && i < len(descs) && descs[i] == w.Description)
+		}
+		if !in {
+			return errIncompleteList
 		}
 	}
 	if add {
@@ -305,7 +340,7 @@ func (cp *PortalSession) setFirewall(ctx context.Context, ip string, add bool) e
 			return n == k && (name == "firewall_whitelist_id[]" || name == "whitelist_host[]" || name == "whitelist_description[]")
 		})
 	}
-	return cp.saveSettings(ctx, f, "firewall", "has been applied")
+	return cp.saveSettings(ctx, f, "firewall")
 }
 
 // ---- NTP on the CompletePBX ----
@@ -364,22 +399,23 @@ func LinkStepRunner(p Profile, sec Secrets, ps *PortalSession, vw *ViciWriter, p
 		c := plan.Config
 		switch s.Kind {
 		case LkCarrier, LkCampaign, LkCampStatus, LkRecycle, LkList, LkUsers, LkAgent, LkViciNTP:
+			if vw == nil {
+				return errors.New("falta el acceso al ViciDial")
+			}
 			return vw.Step(ctx, plan, s)
 		case LkPBXNTP:
 			if s.Action == ActRemove {
 				return PBXNTPRemove(ctx, p, sec)
 			}
-			warn, err := PBXNTPInstall(ctx, p, sec, c.ViciVoiceIP)
-			if vw != nil {
-				vw.warn(warn)
+			if vw == nil { // the warning has nowhere to go
+				return errors.New("falta el acceso al ViciDial")
 			}
+			warn, err := PBXNTPInstall(ctx, p, sec, c.ViciVoiceIP)
+			vw.warn(warn)
 			return err
 		case LkTrunk, LkRingGroup, LkIntrusion, LkFirewall:
 			if ps == nil {
 				return errors.New("falta la sesión del portal")
-			}
-			if !reSite.MatchString(c.Site) || !isIPv4(c.ViciVoiceIP) {
-				return errors.New("sitio o IP del ViciDial inválidos")
 			}
 			return portalStep(ctx, p, sec, ps, c, s)
 		}
@@ -387,20 +423,44 @@ func LinkStepRunner(p Profile, sec Secrets, ps *PortalSession, vw *ViciWriter, p
 	}
 }
 
-func portalStep(ctx context.Context, p Profile, sec Secrets, ps *PortalSession, c LinkConfig, s LinkStep) error {
-	add := s.Action != ActRemove
-	switch s.Kind {
-	case LkIntrusion:
-		return ps.setIntrusion(ctx, c.ViciVoiceIP, add)
-	case LkFirewall:
-		return ps.setFirewall(ctx, c.ViciVoiceIP, add)
+// stepHost is the Vici address a PBX step is about. A removal takes it from the step (the host the
+// planner found on the PBX), because the installed config may not know it; everything else uses the config.
+func stepHost(c LinkConfig, s LinkStep) string {
+	if s.Action == ActRemove {
+		if h := strings.TrimPrefix(s.Before, "hacia "); isIPv4(h) {
+			return h
+		}
 	}
-	st, err := ReadLinkPBXState(ctx, p, sec, LinkAsk{Site: c.Site, ViciVoiceIP: c.ViciVoiceIP})
+	return c.ViciVoiceIP
+}
+
+func portalStep(ctx context.Context, p Profile, sec Secrets, ps *PortalSession, c LinkConfig, s LinkStep) error {
+	if !reSite.MatchString(c.Site) {
+		return errors.New("el código de sitio debe ser de dos dígitos, del 10 al 99")
+	}
+	add, host := s.Action != ActRemove, stepHost(c, s)
+	if s.Kind != LkRingGroup && !isIPv4(host) { // a ring group is found by its description
+		return errors.New("IP del ViciDial inválida")
+	}
+	ask := LinkAsk{Site: c.Site}
+	if isIPv4(host) {
+		ask.ViciVoiceIP = host
+	}
+	st, err := ReadLinkPBXState(ctx, p, sec, ask)
 	if err != nil {
 		return err
 	}
-	if s.Kind == LkTrunk {
-		t := st.siteTrunk(c.Site, c.ViciVoiceIP)
+	switch s.Kind {
+	case LkIntrusion:
+		var known []string
+		for _, w := range st.Intrusion {
+			known = append(known, w.Host)
+		}
+		return ps.setIntrusion(ctx, host, add, known)
+	case LkFirewall:
+		return ps.setFirewall(ctx, host, add, st.Firewall)
+	case LkTrunk:
+		t := st.siteTrunk(c.Site, host)
 		switch {
 		case !add:
 			if t == nil {
@@ -412,8 +472,8 @@ func portalStep(ctx context.Context, p Profile, sec Secrets, ps *PortalSession, 
 		case t == nil:
 			return errors.New("la troncal del ViciDial ya no existe")
 		}
-		return ps.guardObject(ctx, "ombu_trunks", "trunk_id", t.ID, "la troncal "+t.Description, []string{"description", "class_of_service_id"},
-			func() error { return ps.editViciTrunk(ctx, c, t.ID) })
+		return ps.guardObject(ctx, "ombu_trunks", "trunk_id", t.ID, "la troncal", "troncales", "la troncal "+t.Description,
+			[]string{"description", "class_of_service_id"}, func() error { return ps.editViciTrunk(ctx, c, t.ID) })
 	}
 	g := st.ringGroup(c.Site)
 	if !add {
@@ -432,7 +492,7 @@ func portalStep(ctx context.Context, p Profile, sec Secrets, ps *PortalSession, 
 	if g == nil {
 		return errors.New("el grupo de timbrado del ViciDial ya no existe")
 	}
-	return ps.guardObject(ctx, "ombu_ring_groups", "ring_group_id", g.ID, "el grupo de timbrado "+g.Extension,
+	return ps.guardObject(ctx, "ombu_ring_groups", "ring_group_id", g.ID, "el grupo de timbrado", "grupos de timbrado", "el grupo de timbrado "+g.Extension,
 		[]string{"extension", "ringtime", "ringback_sound_id", "table:ombu_ring_group_members"},
 		func() error { return ps.editViciRingGroup(ctx, c, g.ID, ids) })
 }
