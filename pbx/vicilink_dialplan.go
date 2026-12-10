@@ -157,7 +157,8 @@ func CarrierDialplan(c LinkConfig) string {
 	}
 	if c.NoAnswer {
 		l("f04na"+s, "1", `GotoIf($["${DIALSTATUS}"="ANSWER"]?end)`)
-		l("f04na"+s, "n", `System(mysql asterisk -e "UPDATE vicidial_list SET status='SINAG' WHERE lead_id='${FILTER(0123456789,${CALLERID(name):-10})}' AND list_id=`+s+`001 AND status='XFER'")`)
+		// admin.php strips ' and \ from dialplan_entry, so the SQL takes its strings as hex literals
+		l("f04na"+s, "n", fmt.Sprintf(`System(mysql asterisk -e "UPDATE vicidial_list SET status=0x%X WHERE lead_id=${FILTER(0123456789,${CALLERID(name):-10})} AND list_id=%s001 AND status=0x%X")`, statusSINAG, s, "XFER"))
 		l("f04na"+s, "n(end)", "Return()")
 	}
 	return b.String()

@@ -1486,6 +1486,37 @@ func TestViciWriterModifyGuard(t *testing.T) {
 	}
 }
 
+// The Vici's own campaign form rewrites these columns on the first save after an add (lab, 2.14); not F-04's doing.
+func TestViciWriterGuardIgnoresViciNormalizing(t *testing.T) {
+	l := newViciLab(t)
+	const head = "campaign_id\tdial_statuses\thopper_level\tdial_timeout\ttimer_action_seconds\tamd_callmenu\tamd_inbound_group\tdial_status_a\tinbound_no_agents_no_dial_container\n"
+	l.campRow = func() string {
+		if l.bodies["POST 41"] == "" {
+			return head + "XCOM42\t NEW -\t1\t25\t-1\t\t\tNEW\t---DISABLED---\n"
+		}
+		return head + "XCOM42\t NEW -\t1\t25\t1\t---NONE---\t---NONE---\t\t\n"
+	}
+	vs, ps := installed42()
+	c := cfg42()
+	c.RingTime = 30
+	plan := mustPlan(t, vs, ps, c)
+	if err := l.w.Step(context.Background(), plan, stepOf(plan, LkCampaign)); err != nil {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// admin.php strips ' \ and CR from dialplan_entry, and ; and CR from account_entry: F-04's text must not need them.
+func TestCarrierTextSurvivesViciSanitizer(t *testing.T) {
+	for i, c := range variants() {
+		if d := CarrierDialplan(c); strings.ContainsAny(d, "'\\\r") {
+			t.Errorf("variant %d dialplan has a character the Vici strips:\n%s", i, d)
+		}
+		if a := CarrierAccount(c); strings.ContainsAny(a, ";\r") {
+			t.Errorf("variant %d account has a character the Vici strips:\n%s", i, a)
+		}
+	}
+}
+
 func TestViciWriterRefusal(t *testing.T) {
 	l := newViciLab(t)
 	l.refuse["POST 241111111111"] = "CARRIER NOT ADDED - there is already a carrier in the system with this ID"

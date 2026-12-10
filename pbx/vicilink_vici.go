@@ -38,8 +38,12 @@ const (
 	viciGuardErr    = "el ViciDial cambió campos que F-04 no pidió: "
 )
 
-// guardIgnore are columns the ViciDial itself stamps on every modify.
-var guardIgnore = map[string]bool{"campaign_changedate": true, "campaign_stats_refresh": true, "campaign_logindate": true, "campaign_calldate": true}
+// guardIgnore are columns the ViciDial itself stamps on every modify, plus the ones its campaign form writes back
+// changed even when nobody edits them (lab, 2.14: timer_action_seconds loses its minus sign, the AMD menus become
+// ---NONE---, the legacy dial_status_a..e and the no-agents container go blank).
+var guardIgnore = map[string]bool{"campaign_changedate": true, "campaign_stats_refresh": true, "campaign_logindate": true, "campaign_calldate": true,
+	"timer_action_seconds": true, "amd_callmenu": true, "amd_inbound_group": true, "inbound_no_agents_no_dial_container": true,
+	"dial_status_a": true, "dial_status_b": true, "dial_status_c": true, "dial_status_d": true, "dial_status_e": true}
 
 // Step runs one Box == "vici" step.
 func (w *ViciWriter) Step(ctx context.Context, plan LinkPlan, s LinkStep) error {
