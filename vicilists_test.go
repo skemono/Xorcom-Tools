@@ -148,3 +148,52 @@ func TestListStartNeedsHopper(t *testing.T) {
 		t.Errorf("%v", last)
 	}
 }
+
+// F-05 finds the link by content on the saved servers when the profile has none (another machine made it).
+func TestFirstLinked(t *testing.T) {
+	ask := func(answers map[string]string) func(string) (string, bool, error) {
+		return func(id string) (string, bool, error) {
+			switch a := answers[id]; a {
+			case "down":
+				return "", false, errors.New("sin respuesta")
+			case "":
+				return "", false, nil
+			default:
+				return a, true, nil
+			}
+		}
+	}
+	if id, site, err := firstLinked([]string{"v1", "v2", "v3"}, ask(map[string]string{"v1": "down", "v2": "42", "v3": "43"})); err != nil || id != "v2" || site != "42" {
+		t.Errorf("first match: %q %q %v", id, site, err)
+	}
+	if _, _, err := firstLinked([]string{"v1", "v2"}, ask(map[string]string{"v1": "down"})); err == nil || !strings.Contains(err.Error(), "sin respuesta") {
+		t.Errorf("no match and a server down: the error says why: %v", err)
+	}
+	if _, _, err := firstLinked([]string{"v1"}, ask(nil)); !errors.Is(err, errNotLinked) {
+		t.Errorf("no match: %v", err)
+	}
+	if _, _, err := firstLinked(nil, ask(nil)); !errors.Is(err, errNotLinked) {
+		t.Errorf("no servers: %v", err)
+	}
+}
+
+// A failed write after the folio was taken names the folio.
+func TestDialerFailureNamesFolio(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		if r.PostForm.Get("function") == "hopper_list" {
+			fmt.Fprint(w, "order\tlead_id\tphone_number\tstatus\tpriority\n1\t7\t55551234\tNEW\t0")
+			return
+		}
+		fmt.Fprint(w, "ERROR: update_remote_agent USER DOES NOT HAVE PERMISSION")
+	}))
+	defer srv.Close()
+	api := pbx.NewViciAPI(srv.URL, "api", "s3cret")
+	folio := func() (int, error) { return 7, nil }
+	if _, err := startDialer(context.Background(), api, "XCOM42", "94201", folio); err == nil || !strings.HasPrefix(err.Error(), "folio 7: ") {
+		t.Errorf("start: %v", err)
+	}
+	if _, err := stopDialer(context.Background(), api, "94201", folio); err == nil || !strings.HasPrefix(err.Error(), "folio 7: ") {
+		t.Errorf("stop: %v", err)
+	}
+}

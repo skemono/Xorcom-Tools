@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -117,30 +118,58 @@ func (c listCtx) api() *pbx.ViciAPI {
 	return pbx.NewViciAPI(c.v.WebBase(), c.v.Web.User, c.vsec.Web)
 }
 
-// target resolves the linked Vici and the site F-04 installed for the active PBX.
+// target resolves the linked Vici and the site F-04 installed for the active PBX. Without a link saved in this
+// profile (it was made from another machine) every saved Vici is asked: the link is found by content.
 func (s *ViciListService) target(ctx context.Context) (listCtx, error) {
 	p, _, err := s.profiles.active()
 	if err != nil {
 		return listCtx{}, err
 	}
+	ids := []string{p.Vici}
 	if p.Vici == "" {
-		return listCtx{}, errNotLinked
+		ids = nil
+		for _, v := range s.profiles.vicis() {
+			ids = append(ids, v.ID)
+		}
 	}
-	v, vsec, err := s.profiles.vici(p.Vici)
+	ip := ipOf(p.VoiceIP, p.Host)
+	id, site, err := firstLinked(ids, func(id string) (string, bool, error) {
+		v, vsec, err := s.profiles.vici(id)
+		if err != nil {
+			return "", false, err
+		}
+		rctx, cancel := context.WithTimeout(ctx, listReadTimeout)
+		defer cancel()
+		site, ok, err := pbx.LinkedSiteOf(rctx, v, vsec, ip)
+		if err != nil {
+			err = errors.New(pbx.Describe(err))
+		}
+		return site, ok, err
+	})
 	if err != nil {
 		return listCtx{}, err
 	}
-	rctx, cancel := context.WithTimeout(ctx, listReadTimeout)
-	defer cancel()
-	ip := ipOf(p.VoiceIP, p.Host)
-	site, ok, err := pbx.LinkedSiteOf(rctx, v, vsec, ip)
+	v, vsec, err := s.profiles.vici(id)
 	if err != nil {
-		return listCtx{}, errors.New(pbx.Describe(err))
-	}
-	if !ok {
-		return listCtx{}, errNotLinked
+		return listCtx{}, err
 	}
 	return listCtx{p: p, v: v, vsec: vsec, listTarget: listTarget{p.ID, v.ID, site}}, nil
+}
+
+// firstLinked asks each Vici in turn whether this PBX is linked there and returns the first that says so. A Vici
+// that cannot be asked is passed over; its error is returned only when no other one says yes.
+func firstLinked(ids []string, linked func(id string) (string, bool, error)) (id, site string, err error) {
+	var first error
+	for _, id := range ids {
+		site, ok, err := linked(id)
+		switch {
+		case err != nil:
+			first = cmp.Or(first, err)
+		case ok:
+			return id, site, nil
+		}
+	}
+	return "", "", cmp.Or(first, errNotLinked)
 }
 
 // begin starts a preview: refused while an Apply runs; the previous previews are no longer applicable.
@@ -450,7 +479,7 @@ func startDialer(ctx context.Context, api *pbx.ViciAPI, campaign, agent string, 
 		return DialAction{}, err
 	}
 	if err := api.SetRemoteAgent(ctx, agent, true); err != nil {
-		return DialAction{}, errors.New(pbx.Describe(err))
+		return DialAction{}, fmt.Errorf("folio %d: %s", folio, pbx.Describe(err))
 	}
 	return DialAction{folio, fmt.Sprintf("Marcación iniciada: agente remoto %s activo con %d números en el hopper", agent, len(rows))}, nil
 }
@@ -462,12 +491,17 @@ func (s *ViciListService) Stop() (DialAction, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), listReadTimeout)
 	defer cancel()
-	folio, err := s.profiles.NextFolio()
+	return stopDialer(ctx, t.api(), t.agent(), s.profiles.NextFolio)
+}
+
+// stopDialer turns the remote agent off; a failed write names the folio it took.
+func stopDialer(ctx context.Context, api *pbx.ViciAPI, agent string, nextFolio func() (int, error)) (DialAction, error) {
+	folio, err := nextFolio()
 	if err != nil {
 		return DialAction{}, err
 	}
-	if err := t.api().SetRemoteAgent(ctx, t.agent(), false); err != nil {
-		return DialAction{}, errors.New(pbx.Describe(err))
+	if err := api.SetRemoteAgent(ctx, agent, false); err != nil {
+		return DialAction{}, fmt.Errorf("folio %d: %s", folio, pbx.Describe(err))
 	}
-	return DialAction{folio, fmt.Sprintf("Marcación detenida: agente remoto %s inactivo", t.agent())}, nil
+	return DialAction{folio, fmt.Sprintf("Marcación detenida: agente remoto %s inactivo", agent)}, nil
 }

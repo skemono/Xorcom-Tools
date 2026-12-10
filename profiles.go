@@ -273,6 +273,13 @@ func (s *ProfileService) TrustViciFingerprint(id, fingerprint string) error {
 	return err
 }
 
+// vicis lists the saved ViciDial servers.
+func (s *ProfileService) vicis() []pbx.ViciProfile {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]pbx.ViciProfile{}, s.store.Vicis()...)
+}
+
 // linkPBX links a PBX to a ViciDial server and stores both voice addresses in one locked section.
 func (s *ProfileService) linkPBX(pbxID, viciID, pbxVoiceIP, viciVoiceIP string) error {
 	s.mu.Lock()

@@ -160,7 +160,7 @@ func installedFixture(account string) (pbx.ViciState, pbx.LinkPBXState) {
 		account = pbx.CarrierAccount(c)
 	}
 	vs := pbx.ViciState{Carriers: []pbx.ViciCarrier{{ID: "x", Name: "XCOM42", Description: pbx.ViciCarrierDesc, Host: "10.0.0.2", Account: account, Dialplan: pbx.CarrierDialplan(c), Active: true}}}
-	return vs, pbx.LinkPBXState{}
+	return vs, pbx.LinkPBXState{Addrs: []string{"10.0.0.2"}}
 }
 
 func TestViciLinkDistinct(t *testing.T) {
@@ -174,6 +174,33 @@ func TestViciLinkDistinct(t *testing.T) {
 	}
 	if linked, distinct, _, _ := installedView(pbx.ViciState{}, pbx.LinkPBXState{}, "10.0.0.2"); linked || distinct {
 		t.Error("no carrier: not linked, not distinto")
+	}
+	// a saved voice IP that is not one of the PBX's addresses links nothing
+	vs, ps = installedFixture("")
+	ps.Addrs = []string{"10.0.0.3"}
+	if linked, _, _, _ := installedView(vs, ps, "10.0.0.2"); linked {
+		t.Error("10.0.0.2 is not this PBX's address")
+	}
+}
+
+// The link is recognized by content: the F-04 carrier whose host is one of the PBX's own addresses.
+func TestLinkedAddr(t *testing.T) {
+	vs, _ := installedFixture("") // carrier XCOM42 toward 10.0.0.2
+	for _, c := range []struct {
+		addrs    []string
+		proposed string
+		site, ip string
+		ok       bool
+	}{
+		{[]string{"10.0.0.2"}, "10.0.0.2", "42", "10.0.0.2", true},
+		{[]string{"10.0.0.9", "10.0.0.2"}, "10.0.0.9", "42", "10.0.0.2", true}, // linked through a second address
+		{[]string{"10.0.0.3"}, "10.0.0.2", "", "", false},                      // a stale saved IP is not the PBX's
+		{nil, "10.0.0.2", "", "", false},
+	} {
+		site, ip, ok := linkedAddr(vs, c.addrs, c.proposed)
+		if site != c.site || ip != c.ip || ok != c.ok {
+			t.Errorf("%v %q: got %q %q %v", c.addrs, c.proposed, site, ip, ok)
+		}
 	}
 }
 

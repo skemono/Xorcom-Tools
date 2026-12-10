@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -254,10 +255,24 @@ func (s *ViciLinkService) release() {
 	s.mu.Unlock()
 }
 
+// linkedAddr finds this PBX linked on the Vici by content (spec §6), never by a local record: the site of the
+// F-04 carrier whose host is one of the PBX's own addresses, the proposed one first.
+func linkedAddr(vs pbx.ViciState, addrs []string, proposed string) (site, ip string, ok bool) {
+	for _, a := range append([]string{proposed}, addrs...) {
+		if !slices.Contains(addrs, a) {
+			continue // a saved voice IP the PBX does not have links nothing
+		}
+		if site, ok := pbx.LinkedSite(vs, a); ok {
+			return site, a, true
+		}
+	}
+	return "", "", false
+}
+
 // installedView reads the link from both states: whether it is there, whether its carrier was edited by
 // hand ("distinto": it does not parse), and the installed settings.
 func installedView(vs pbx.ViciState, ps pbx.LinkPBXState, pbxIP string) (linked, distinct bool, site string, cfg pbx.LinkConfig) {
-	site, linked = pbx.LinkedSite(vs, pbxIP)
+	site, _, linked = linkedAddr(vs, ps.Addrs, pbxIP)
 	if !linked {
 		return false, false, "", pbx.LinkConfig{}
 	}
@@ -293,19 +308,13 @@ func (s *ViciLinkService) linkedVici(p pbx.Profile) string {
 	return ""
 }
 
-func (s *ViciLinkService) vicis() []pbx.ViciProfile {
-	s.profiles.mu.Lock()
-	defer s.profiles.mu.Unlock()
-	return append([]pbx.ViciProfile{}, s.profiles.store.Vicis()...)
-}
-
 func (s *ViciLinkService) State(viciID string) (LinkView, error) {
 	p, sec, err := s.profiles.active()
 	if err != nil {
 		return LinkView{}, err
 	}
 	p.Vici = s.linkedVici(p)
-	view := LinkView{Vicis: s.vicis(), ViciID: viciID, SavedVici: p.Vici, QueueAnswers: pbx.QueueAnswersOnEntry}
+	view := LinkView{Vicis: s.profiles.vicis(), ViciID: viciID, SavedVici: p.Vici, QueueAnswers: pbx.QueueAnswersOnEntry}
 	if view.ViciID == "" {
 		view.ViciID = p.Vici
 	}
@@ -324,6 +333,9 @@ func (s *ViciLinkService) State(viciID string) (LinkView, error) {
 	}
 	view.PBX, view.Vici, view.NTPOffered = ps, vs, ntpOffered(ps)
 	pbxIP := proposeVoiceIP(p.VoiceIP, ps.RouteSrc, ps.Addrs)
+	if _, ip, ok := linkedAddr(vs, ps.Addrs, pbxIP); ok {
+		pbxIP = ip
+	}
 	viciIP := proposeVoiceIP(v.VoiceIP, vs.RouteSrc, vs.Addrs)
 	view.DestAuto = "ringgroup"
 	if ps.HasCC {
@@ -344,6 +356,13 @@ func (s *ViciLinkService) State(viciID string) (LinkView, error) {
 	}
 	if view.Config.ViciVoiceIP == "" {
 		view.Config.ViciVoiceIP = viciIP
+	}
+	// a link made from another machine: this profile adopts it, so Quitar and F-05 work here too
+	if view.Linked && p.Vici == "" {
+		if err := s.profiles.linkPBX(p.ID, v.ID, view.Config.PBXVoiceIP, view.Config.ViciVoiceIP); err != nil {
+			return LinkView{}, err
+		}
+		view.SavedVici = v.ID
 	}
 	return view, nil
 }

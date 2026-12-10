@@ -322,7 +322,7 @@ func viciEmpty() ViciState {
 }
 
 func pbxEmpty() LinkPBXState {
-	return LinkPBXState{HasCC: true, Taken: map[string]bool{}, RingGroupFree: true, Classes: []XClass{{ID: 10, Name: "cos-all-local"}}}
+	return LinkPBXState{HasCC: true, Taken: map[string]bool{}, RingGroupFree: true, Classes: []XClass{{ID: 10, Name: "cos-all-local"}}, Addrs: []string{"10.0.0.2"}}
 }
 
 func cfg42() LinkConfig {
@@ -596,6 +596,7 @@ func TestPlanLinkRefusesImmutableChange(t *testing.T) {
 		"dest": func(c *LinkConfig) { c.Dest, c.Queue, c.NoAnswer = "queue", "7510", false },
 	} {
 		vs, ps := installed42()
+		vs.Addrs = append(vs.Addrs, "10.0.0.5") // the Vici's second address
 		c := cfg42()
 		mod(&c)
 		if _, err := PlanLink(vs, ps, c); err == nil || !strings.Contains(err.Error(), "use Quitar y luego Aplicar") {
@@ -612,7 +613,9 @@ func TestPlanTwoSitesIndependent(t *testing.T) {
 	}
 	c := cfg42()
 	c.Site, c.PBXVoiceIP = site, "10.0.0.3"
-	p := mustPlan(t, vs, pbxEmpty(), c)
+	other := pbxEmpty() // another PBX
+	other.Addrs = []string{"10.0.0.3"}
+	p := mustPlan(t, vs, other, c)
 	for _, s := range p.Steps {
 		if s.Status != CbNew || strings.Contains(s.Label+s.Before+s.After+s.Error, "42") {
 			t.Errorf("%s: %s %q %q %q", s.Kind, s.Status, s.Label, s.Error, s.After)
@@ -825,7 +828,9 @@ func TestPlanLinkRefusesOtherPBXSite(t *testing.T) { // review probe 1
 	vs, _ := installed42()
 	c := cfg42()
 	c.PBXVoiceIP = "10.0.0.3"
-	if _, err := PlanLink(vs, pbxEmpty(), c); err == nil || !strings.Contains(err.Error(), "el sitio 42 pertenece a la PBX 10.0.0.2") {
+	ps := pbxEmpty()
+	ps.Addrs = []string{"10.0.0.3"}
+	if _, err := PlanLink(vs, ps, c); err == nil || !strings.Contains(err.Error(), "el sitio 42 pertenece a la PBX 10.0.0.2") {
 		t.Errorf("err=%v", err)
 	}
 }
@@ -835,7 +840,9 @@ func TestPlanLinkKeptListIsTaken(t *testing.T) { // review probe 10
 	vs.Lists = []ViciList{{ID: "42001", Name: "XORCOM Patsy", Campaign: "XCOM42", Active: false, Leads: 7}}
 	c := cfg42()
 	c.PBXVoiceIP, c.PBXName = "10.0.0.3", "Otra"
-	p := mustPlan(t, vs, pbxEmpty(), c)
+	ps := pbxEmpty()
+	ps.Addrs = []string{"10.0.0.3"}
+	p := mustPlan(t, vs, ps, c)
 	if s := stepOf(p, LkList); s.Status != CbBlocked || !strings.Contains(s.Error, "42001") {
 		t.Errorf("list: %+v", s)
 	}
@@ -1077,7 +1084,9 @@ func TestOtherPBXRefusalComesFirst(t *testing.T) {
 	vs.Agents[0].Status = "ACTIVE"
 	c := cfg42()
 	c.PBXVoiceIP = "10.0.0.3"
-	_, err := PlanLink(vs, pbxEmpty(), c)
+	other := pbxEmpty()
+	other.Addrs = []string{"10.0.0.3"}
+	_, err := PlanLink(vs, other, c)
 	if err == nil || strings.Contains(err.Error(), "detenga") || strings.Contains(err.Error(), "use Quitar") || !strings.Contains(err.Error(), "10.0.0.2") {
 		t.Errorf("link: %v", err)
 	}
@@ -1165,6 +1174,25 @@ func TestVerifyLinkRemoveNTPWithoutConfig(t *testing.T) {
 	delete(vs.NTPRules, "42")
 	if got := VerifyLink(un, []LinkStep{{Kind: LkViciNTP, Status: CbApplied}}, vs, ps); got[0].Status != CbApplied {
 		t.Errorf("gone: %+v", got[0])
+	}
+}
+
+// The voice IPs are checked against what each box says it has: a typed address never links anything.
+func TestPlanLinkRefusesForeignVoiceIPs(t *testing.T) {
+	c := cfg42()
+	c.PBXVoiceIP = "10.0.0.3"
+	if _, err := PlanLink(viciEmpty(), pbxEmpty(), c); err == nil || err.Error() != "la IP de voz 10.0.0.3 no es de esta PBX" {
+		t.Errorf("pbx: %v", err)
+	}
+	c = cfg42()
+	c.ViciVoiceIP = "10.0.0.50"
+	if _, err := PlanLink(viciEmpty(), pbxEmpty(), c); err == nil || err.Error() != "la IP de voz 10.0.0.50 no es del ViciDial" {
+		t.Errorf("vici: %v", err)
+	}
+	ps := pbxEmpty()
+	ps.Addrs = []string{"10.0.0.9", "10.0.0.2"} // a second address of the PBX is its own
+	if _, err := PlanLink(viciEmpty(), ps, cfg42()); err != nil {
+		t.Errorf("own address: %v", err)
 	}
 }
 

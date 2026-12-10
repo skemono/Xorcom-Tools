@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -725,6 +726,13 @@ func PlanLink(vs ViciState, ps LinkPBXState, c LinkConfig) (LinkPlan, error) {
 	}
 	if linkName(c.ViciName) == "" || linkName(c.PBXName) == "" {
 		return LinkPlan{}, errors.New("falta el nombre del servidor ViciDial o de la PBX para nombrar lo que se crea")
+	}
+	// the voice IPs are what each box says it has, never only what was typed
+	if !slices.Contains(ps.Addrs, c.PBXVoiceIP) {
+		return LinkPlan{}, fmt.Errorf("la IP de voz %s no es de esta PBX", c.PBXVoiceIP)
+	}
+	if !vs.isVici(c.ViciVoiceIP) {
+		return LinkPlan{}, fmt.Errorf("la IP de voz %s no es del ViciDial", c.ViciVoiceIP)
 	}
 	if cr := f04Carrier(vs, c.Site); cr != nil && cr.Host != c.PBXVoiceIP {
 		return LinkPlan{}, errOtherPBX(c.Site, cr.Host)
