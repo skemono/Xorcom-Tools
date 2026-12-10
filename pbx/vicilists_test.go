@@ -14,7 +14,7 @@ func TestNormalizePhone(t *testing.T) {
 			t.Errorf("%q -> %q %v, want 55551234", s, got, ok)
 		}
 	}
-	for _, s := range []string{"", "5555123", "555512345", "18001234", "95551234", "502555512", "abc"} {
+	for _, s := range []string{"", "5555123", "555512345", "18001234", "95551234", "502555512", "abc", "5.56E+07", "5.5E+07"} {
 		if got, ok := NormalizePhone(s); ok {
 			t.Errorf("%q must be rejected, got %q", s, got)
 		}
@@ -133,5 +133,47 @@ func TestReadListSummary(t *testing.T) {
 	}
 	if _, err := ReadListSummary(context.Background(), v, ViciSecrets{SSH: "pw"}, "4;2"); err == nil {
 		t.Error("a bad site must be rejected")
+	}
+}
+
+func TestLeadIDsByStatusEmptyMeansAll(t *testing.T) {
+	var sql string
+	addr, fp := fakeSSH(t, func(_ string, in []byte) (string, string, int) { sql = string(in); return "lead_id\n7\n", "", 0 })
+	p := sshProfile(t, addr, fp)
+	v := ViciProfile{Host: p.Host, SSH: p.SSH}
+	for _, st := range [][]string{nil, {}} {
+		if ids, err := LeadIDsByStatus(context.Background(), v, ViciSecrets{SSH: "pw"}, "42001", st); err != nil || len(ids) != 1 || strings.Contains(sql, "status") {
+			t.Errorf("%#v: ids %v err %v sql %q", st, ids, err, sql)
+		}
+	}
+}
+
+func TestListTargetSite(t *testing.T) {
+	var sql string
+	addr, fp := fakeSSH(t, func(_ string, in []byte) (string, string, int) {
+		sql = string(in)
+		return "carrier_id\tcarrier_name\tcarrier_description\thost\nf04x42\tXCOM42\tUtilidades XORCOM F-04\thost=10.0.0.2\r\n", "", 0
+	})
+	p := sshProfile(t, addr, fp)
+	v := ViciProfile{Host: p.Host, SSH: p.SSH}
+	site, ok, err := LinkedSiteOf(context.Background(), v, ViciSecrets{SSH: "pw"}, "10.0.0.2")
+	if err != nil || !ok || site != "42" {
+		t.Fatalf("site %q ok %v err %v", site, ok, err)
+	}
+	if !strings.Contains(sql, "carrier_description = 'Utilidades XORCOM F-04'") || strings.Contains(sql, "vicidial_campaigns") {
+		t.Errorf("one slim query on the F-04 carriers: %q", sql)
+	}
+	if _, ok, _ := LinkedSiteOf(context.Background(), v, ViciSecrets{SSH: "pw"}, "10.0.0.9"); ok {
+		t.Error("another PBX's address is not linked")
+	}
+}
+
+func TestViciStateFirewallTimeout(t *testing.T) {
+	if !strings.Contains(viciStateScript(ViciAsk{}), `elif [ $rc -eq 124 ]; then echo "no responde"`) {
+		t.Error("a firewall-cmd timeout (124) must answer no responde, not an error")
+	}
+	st, err := parseViciState(strings.Replace(cannedVici(""), "running\n", "no responde\n", 1), []string{"9425555", "7000"})
+	if err != nil || st.FirewalldUp {
+		t.Errorf("no responde reads as not up, without error: %v %v", err, st.FirewalldUp)
 	}
 }

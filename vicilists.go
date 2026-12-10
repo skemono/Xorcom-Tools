@@ -133,11 +133,10 @@ func (s *ViciListService) target(ctx context.Context) (listCtx, error) {
 	rctx, cancel := context.WithTimeout(ctx, listReadTimeout)
 	defer cancel()
 	ip := ipOf(p.VoiceIP, p.Host)
-	vs, err := pbx.ReadViciState(rctx, v, vsec, pbx.ViciAsk{PBXVoiceIP: ip})
+	site, ok, err := pbx.LinkedSiteOf(rctx, v, vsec, ip)
 	if err != nil {
 		return listCtx{}, errors.New(pbx.Describe(err))
 	}
-	site, ok := pbx.LinkedSite(vs, ip)
 	if !ok {
 		return listCtx{}, errNotLinked
 	}
@@ -294,32 +293,42 @@ func (s *ViciListService) ApplyLoad() (ItemsResult, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), listApplyTimeout)
 	defer cancel()
-	api, res := t.api(), ItemsResult{Folio: folio}
-	for i, l := range run.plan.Valid {
-		switch err := api.AddLead(ctx, t.listID(), l.Phone, l.Name); {
+	api := t.api()
+	res := runLoad(ctx, run.plan.Valid, func(c context.Context, l pbx.Lead) error {
+		return api.AddLead(c, t.listID(), l.Phone, l.Name)
+	}, func(done int) { application.Get().Event.Emit("vicilistas:avance", done) })
+	res.Folio = folio
+	return res, nil
+}
+
+// runLoad adds every lead with add: a duplicate counts as already there, any other error as a failure with its
+// line. When ctx ends, every lead not yet tried is reported as not run. progress gets the count every progressEvery rows.
+func runLoad(ctx context.Context, leads []pbx.Lead, add func(context.Context, pbx.Lead) error, progress func(int)) ItemsResult {
+	var res ItemsResult
+	for i, l := range leads {
+		switch err := add(ctx, l); {
 		case err == nil:
 			res.Done++
 		case errors.Is(err, pbx.ErrDuplicateLead):
 			res.Already++
-		case ctx.Err() != nil: // out of time: the rest did not run
-			res.Failed = append(res.Failed, ItemFail{Line: l.Line, Phone: l.Phone, Error: "se agotó el tiempo"})
-			return res, nil
+		case ctx.Err() != nil: // out of time: this row and the rest did not run
+			for _, r := range leads[i:] {
+				res.Failed = append(res.Failed, ItemFail{Line: r.Line, Phone: r.Phone, Error: "no se ejecutó: se agotó el tiempo"})
+			}
+			return res
 		default:
 			res.Failed = append(res.Failed, ItemFail{Line: l.Line, Phone: l.Phone, Error: err.Error()})
 		}
 		if (i+1)%progressEvery == 0 {
-			application.Get().Event.Emit("vicilistas:avance", i+1)
+			progress(i + 1)
 		}
 	}
-	return res, nil
+	return res
 }
 
 func (s *ViciListService) PreviewReset(statuses []string) (ResetPreview, error) {
 	if err := s.begin(); err != nil {
 		return ResetPreview{}, err
-	}
-	if len(statuses) == 0 {
-		return ResetPreview{}, errors.New("elija al menos un estado")
 	}
 	t, err := s.target(context.Background())
 	if err != nil {
@@ -340,7 +349,7 @@ func (s *ViciListService) PreviewReset(statuses []string) (ResetPreview, error) 
 	}
 	pv := ResetPreview{Total: len(ids)}
 	for _, c := range sum.Statuses {
-		if slices.Contains(statuses, c.Status) {
+		if len(statuses) == 0 || slices.Contains(statuses, c.Status) {
 			pv.Counts = append(pv.Counts, c)
 		}
 	}
@@ -383,7 +392,11 @@ func (s *ViciListService) ApplyReset() (ItemsResult, error) {
 	res := ItemsResult{Folio: folio}
 	// ponytail: one failure for the whole call; ResetLeads does not say which chunk broke
 	if err := t.api().ResetLeads(ctx, now); err != nil {
-		res.Failed = []ItemFail{{Error: err.Error()}}
+		msg := err.Error()
+		if len(now) > 1000 { // ResetLeads works in chunks of 1000: an earlier one may have gone through
+			msg += ": parte de la lista pudo quedar reseteada: vuelva a generar la vista previa"
+		}
+		res.Failed = []ItemFail{{Error: msg}}
 		return res, nil
 	}
 	res.Done = len(now)
@@ -399,7 +412,10 @@ func (s *ViciListService) Hopper() ([]pbx.HopperRow, error) {
 	defer cancel()
 	rows, err := t.api().Hopper(ctx, t.campaign())
 	if err != nil {
-		return nil, err
+		return nil, errors.New(pbx.Describe(err))
+	}
+	if rows == nil {
+		rows = []pbx.HopperRow{}
 	}
 	return rows, nil
 }
@@ -411,17 +427,22 @@ func (s *ViciListService) Start() (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), listReadTimeout)
 	defer cancel()
-	rows, err := t.api().Hopper(ctx, t.campaign())
+	return startDialer(ctx, t.api(), t.campaign(), t.agent())
+}
+
+// startDialer turns the remote agent on, but only when the hopper has numbers to dial.
+func startDialer(ctx context.Context, api *pbx.ViciAPI, campaign, agent string) (string, error) {
+	rows, err := api.Hopper(ctx, campaign)
 	if err != nil {
-		return "", err
+		return "", errors.New(pbx.Describe(err))
 	}
 	if len(rows) == 0 {
 		return "", errors.New("No hay números en el hopper: cargue o resetee leads")
 	}
-	if err := t.api().SetRemoteAgent(ctx, t.agent(), true); err != nil {
-		return "", err
+	if err := api.SetRemoteAgent(ctx, agent, true); err != nil {
+		return "", errors.New(pbx.Describe(err))
 	}
-	return fmt.Sprintf("Marcación iniciada: agente remoto %s activo con %d números en el hopper", t.agent(), len(rows)), nil
+	return fmt.Sprintf("Marcación iniciada: agente remoto %s activo con %d números en el hopper", agent, len(rows)), nil
 }
 
 func (s *ViciListService) Stop() (string, error) {
@@ -432,7 +453,7 @@ func (s *ViciListService) Stop() (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), listReadTimeout)
 	defer cancel()
 	if err := t.api().SetRemoteAgent(ctx, t.agent(), false); err != nil {
-		return "", err
+		return "", errors.New(pbx.Describe(err))
 	}
 	return fmt.Sprintf("Marcación detenida: agente remoto %s inactivo", t.agent()), nil
 }

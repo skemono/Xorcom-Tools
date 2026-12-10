@@ -27,7 +27,13 @@ func NormalizePhone(s string) (string, bool) {
 		if err != nil || f != float64(int64(f)) {
 			return "", false
 		}
-		s = strconv.FormatInt(int64(f), 10)
+		mant, _, _ := strings.Cut(strings.ToLower(s), "e")
+		res := strconv.FormatInt(int64(f), 10)
+		// "5.56E+07" is 55600000: only a mantissa whose digits are all the number's digits is a real phone
+		if len(strings.Replace(mant, ".", "", 1)) != len(res) {
+			return "", false
+		}
+		s = res
 	}
 	s = strings.TrimPrefix(rePhoneCut.Replace(s), "+")
 	if len(s) == 11 && strings.HasPrefix(s, "502") {
@@ -199,6 +205,23 @@ func ReadListSummary(ctx context.Context, v ViciProfile, sec ViciSecrets, site s
 	return s, nil
 }
 
+// LinkedSiteOf finds the site of the F-04 carrier whose host is this PBX with one slim query, not the whole
+// state read: F-05 must work (Stop above all) even when an unrelated part of the server does not answer.
+func LinkedSiteOf(ctx context.Context, v ViciProfile, sec ViciSecrets, pbxVoiceIP string) (string, bool, error) {
+	rows, err := ViciMySQL(ctx, v, sec, "SELECT carrier_id, carrier_name, IFNULL(carrier_description, '') AS carrier_description, "+
+		"IFNULL(REGEXP_SUBSTR(account_entry, '(?m)^host=.*$'), '') AS host FROM vicidial_server_carriers WHERE carrier_description = '"+ViciCarrierDesc+"';")
+	if err != nil {
+		return "", false, err
+	}
+	var vs ViciState
+	for _, r := range rows {
+		vs.Carriers = append(vs.Carriers, ViciCarrier{ID: r["carrier_id"], Name: r["carrier_name"], Description: r["carrier_description"],
+			Host: strings.TrimRight(strings.TrimPrefix(r["host"], "host="), "\r")})
+	}
+	site, ok := LinkedSite(vs, pbxVoiceIP)
+	return site, ok, nil
+}
+
 // ListPhones is the set of phone numbers already in the list.
 func ListPhones(ctx context.Context, v ViciProfile, sec ViciSecrets, listID string) (map[string]bool, error) {
 	if !reDigits.MatchString(listID) || len(listID) > 12 {
@@ -215,16 +238,13 @@ func ListPhones(ctx context.Context, v ViciProfile, sec ViciSecrets, listID stri
 	return m, nil
 }
 
-// LeadIDsByStatus lists the list's lead ids in order; nil statuses means every lead.
+// LeadIDsByStatus lists the list's lead ids in order; nil or empty statuses means every lead (NULL status too).
 func LeadIDsByStatus(ctx context.Context, v ViciProfile, sec ViciSecrets, listID string, statuses []string) ([]int, error) {
 	if !reDigits.MatchString(listID) || len(listID) > 12 {
 		return nil, fmt.Errorf("lista inválida «%s»", listID)
 	}
 	sql := "SELECT lead_id FROM vicidial_list WHERE list_id = '" + listID + "'"
-	if statuses != nil {
-		if len(statuses) == 0 {
-			return nil, errors.New("no hay estados elegidos")
-		}
+	if len(statuses) > 0 {
 		q := make([]string, len(statuses))
 		for i, st := range statuses {
 			if !reStatus.MatchString(st) {

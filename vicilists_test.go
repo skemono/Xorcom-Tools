@@ -1,8 +1,17 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/skemono/Xorcom-Tools/pbx"
 )
 
 func TestListRunChecks(t *testing.T) {
@@ -29,5 +38,109 @@ func TestListRunChecks(t *testing.T) {
 		if err := checkResetIDs([]int{1, 2, 3}, now); err == nil || !strings.Contains(err.Error(), "la lista cambió desde la vista previa") {
 			t.Errorf("%v must be refused: %v", now, err)
 		}
+	}
+}
+
+func TestListGate(t *testing.T) {
+	s := &ViciListService{}
+	s.load, s.reset = &loadRun{}, &resetRun{}
+	if err := s.begin(); err != nil || s.load != nil || s.reset != nil {
+		t.Fatalf("begin must clear the previews: %v", err)
+	}
+	s.load = &loadRun{}
+	l, _, err := s.claim()
+	if err != nil || l == nil || s.load != nil {
+		t.Fatalf("claim takes the preview once: %v", err)
+	}
+	if err := s.begin(); err == nil || !strings.Contains(err.Error(), "en curso") {
+		t.Errorf("preview while running: %v", err)
+	}
+	if _, _, err := s.claim(); err == nil {
+		t.Error("second Apply must be refused")
+	}
+	s.release()
+	if err := s.begin(); err != nil {
+		t.Errorf("after release: %v", err)
+	}
+}
+
+func leads(n int) []pbx.Lead {
+	var l []pbx.Lead
+	for i := 0; i < n; i++ {
+		l = append(l, pbx.Lead{Line: i + 2, Phone: fmt.Sprintf("5555%04d", i)})
+	}
+	return l
+}
+
+func TestApplyLoadLoop(t *testing.T) {
+	var prog []int
+	add := func(_ context.Context, l pbx.Lead) error {
+		switch l.Line {
+		case 3:
+			return fmt.Errorf("%w: ViciDial: x", pbx.ErrDuplicateLead)
+		case 4:
+			return errors.New("ViciDial: ERROR boom")
+		}
+		return nil
+	}
+	res := runLoad(context.Background(), leads(60), add, func(n int) { prog = append(prog, n) })
+	if res.Done != 58 || res.Already != 1 || len(res.Failed) != 1 || res.Failed[0].Line != 4 || res.Failed[0].Phone != "55550002" || !strings.Contains(res.Failed[0].Error, "boom") {
+		t.Fatalf("%+v", res)
+	}
+	if fmt.Sprint(prog) != "[25 50]" {
+		t.Errorf("progress every 25 rows: %v", prog)
+	}
+	// time runs out at the 3rd row: it and the rest are reported, nothing vanishes
+	ctx, cancel := context.WithCancel(context.Background())
+	n := 0
+	res = runLoad(ctx, leads(5), func(c context.Context, _ pbx.Lead) error {
+		if n++; n == 3 {
+			cancel()
+			return c.Err()
+		}
+		return nil
+	}, func(int) {})
+	if res.Done != 2 || len(res.Failed) != 3 || res.Failed[0].Line != 4 || !strings.Contains(res.Failed[2].Error, "no se ejecutó: se agotó el tiempo") {
+		t.Fatalf("%+v", res)
+	}
+	if res.Done+res.Already+len(res.Failed) != 5 {
+		t.Error("every row must be accounted for")
+	}
+}
+
+func TestListStartNeedsHopper(t *testing.T) {
+	var mu sync.Mutex
+	var calls []url.Values
+	hopper := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		mu.Lock()
+		calls = append(calls, r.PostForm)
+		mu.Unlock()
+		switch r.PostForm.Get("function") {
+		case "hopper_list":
+			fmt.Fprint(w, hopper)
+		default:
+			fmt.Fprint(w, "SUCCESS: ok")
+		}
+	}))
+	defer srv.Close()
+	api := pbx.NewViciAPI(srv.URL, "api", "s3cret")
+	hopper = "ERROR: hopper_list THERE ARE NO LEADS IN THE HOPPER FOR THIS CAMPAIGN: api|XCOM42"
+	if _, err := startDialer(context.Background(), api, "XCOM42", "94201"); err == nil || !strings.Contains(err.Error(), "No hay números en el hopper") {
+		t.Fatalf("empty hopper: %v", err)
+	}
+	for _, c := range calls {
+		if c.Get("function") == "update_remote_agent" {
+			t.Fatal("an empty hopper must not start the agent")
+		}
+	}
+	hopper = "order\tlead_id\tphone_number\tstatus\tpriority\n1\t7\t55551234\tNEW\t0"
+	if _, err := startDialer(context.Background(), api, "XCOM42", "94201"); err != nil {
+		t.Fatal(err)
+	}
+	last := calls[len(calls)-1]
+	if last.Get("function") != "update_remote_agent" || last.Get("agent_user") != "94201" || last.Get("status") != "ACTIVE" {
+		t.Errorf("%v", last)
 	}
 }
