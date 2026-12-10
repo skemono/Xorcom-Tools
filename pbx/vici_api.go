@@ -18,8 +18,11 @@ var ErrDuplicateLead = errors.New("el teléfono ya existe en la lista")
 
 // HopperRow is one lead waiting in a campaign's hopper; Order is its 1-based position.
 type HopperRow struct {
-	Order, LeadID, Priority int
-	Phone, Status           string
+	Order    int    `json:"order"`
+	LeadID   int    `json:"leadId"`
+	Priority int    `json:"priority"`
+	Phone    string `json:"phone"`
+	Status   string `json:"status"`
 }
 
 // ViciAPI talks to the ViciDial non_agent_api.php: one urlencoded POST per function.
