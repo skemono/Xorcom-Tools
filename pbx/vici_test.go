@@ -612,3 +612,58 @@ func TestViciAPIListParams(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreUnlink(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "profiles.json")
+	s, _ := OpenStore(path)
+	p, _ := s.Put(Profile{Name: "P", Host: "10.0.0.2"})
+	v, _ := s.PutVici(ViciProfile{Name: "V", Host: "10.0.0.1"})
+	if err := s.Unlink("nope"); err == nil {
+		t.Error("Unlink of a missing PBX must fail")
+	}
+	if err := s.Link(p.ID, v.ID, "10.0.0.2", "10.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Unlink(p.ID); err != nil {
+		t.Fatal(err)
+	}
+	s2, _ := OpenStore(path)
+	gp, _ := s2.Get(p.ID)
+	if gp.Vici != "" || gp.VoiceIP != "10.0.0.2" {
+		t.Fatalf("Unlink must clear the link and keep the voice IP: %+v", gp)
+	}
+	if err := s2.DeleteVici(v.ID); err != nil {
+		t.Errorf("an unlinked Vici can be deleted: %v", err)
+	}
+}
+
+func TestTracedSite(t *testing.T) {
+	vs := ViciState{ServerIP: "10.0.0.1"}
+	if _, ok := TracedSite(vs, LinkPBXState{}); ok {
+		t.Error("nothing traced")
+	}
+	ps := LinkPBXState{Trunks: []XTrunk{{Peer: "vicidial42", Host: "10.0.0.9"}}}
+	if _, ok := TracedSite(vs, ps); ok {
+		t.Error("a trunk toward another host is not F-04's")
+	}
+	ps.Trunks[0].Host = "10.0.0.1"
+	if s, ok := TracedSite(vs, ps); !ok || s != "42" {
+		t.Errorf("trunk trace: %q %v", s, ok)
+	}
+	ps = LinkPBXState{RingGroups: []XRingGroup{{Description: "ViciDIAL 57"}}}
+	if s, ok := TracedSite(vs, ps); !ok || s != "57" {
+		t.Errorf("ring group trace: %q %v", s, ok)
+	}
+}
+
+func TestViciRights(t *testing.T) {
+	for _, u := range []string{"", "a", "x'; DROP", "with space", strings.Repeat("a", 21)} {
+		_, err := ReadViciUserRights(context.Background(), ViciProfile{Web: ViciWebConfig{User: u}}, ViciSecrets{})
+		if err == nil || !strings.Contains(err.Error(), "no es válido") {
+			t.Errorf("user %q must be refused before any SSH: %v", u, err)
+		}
+	}
+	if q := viciRightsSQL("admin"); strings.Contains(q, "pass") || !strings.Contains(q, "user = 'admin'") {
+		t.Errorf("rights SQL: %s", q)
+	}
+}

@@ -17,9 +17,7 @@ func ReadViciUserRights(ctx context.Context, v ViciProfile, sec ViciSecrets) (ma
 		return nil, errors.New("el usuario web del ViciDial no es válido: revíselo en el perfil")
 	}
 	var b strings.Builder
-	sqlSectionDB(&b, "asterisk", "rights", "SELECT active, user_level, vdc_agent_api_access, modify_users, delete_users, modify_lists, "+
-		"modify_leads, modify_remoteagents, view_reports, IFNULL(api_allowed_functions, '') AS api_allowed_functions "+
-		"FROM vicidial_users WHERE user = '"+user+"';")
+	sqlSectionDB(&b, "asterisk", "rights", viciRightsSQL(user))
 	out, err := SSHExec(ctx, v.SSHTarget(), sec.SSH, sec.SSHKey, "bash -s", strings.NewReader(b.String()))
 	if err != nil {
 		return nil, fmt.Errorf("no se pudieron leer los permisos del usuario web: %w", err)
@@ -36,4 +34,11 @@ func ReadViciUserRights(ctx context.Context, v ViciProfile, sec ViciSecrets) (ma
 		return nil, fmt.Errorf("el usuario web «%s» no existe en el ViciDial", user)
 	}
 	return rows[0], nil
+}
+
+// viciRightsSQL names the rights columns only: never pass or pass_hash. user is validated by the caller.
+func viciRightsSQL(user string) string {
+	return "SELECT active, user_level, vdc_agent_api_access, modify_users, delete_users, modify_lists, " +
+		"modify_leads, modify_remoteagents, view_reports, IFNULL(api_allowed_functions, '') AS api_allowed_functions " +
+		"FROM vicidial_users WHERE user = '" + user + "';"
 }

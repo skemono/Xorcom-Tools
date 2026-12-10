@@ -217,3 +217,18 @@ func ViciCheck(ctx context.Context, v ViciProfile, sec ViciSecrets) []ChannelRes
 		}},
 	})
 }
+
+// Unlink clears a PBX's link to its ViciDial server (after Quitar). Both voice addresses stay.
+func (s *Store) Unlink(pbxID string) error {
+	pi := s.index(pbxID)
+	if pi < 0 {
+		return fmt.Errorf("el perfil %q no existe", pbxID)
+	}
+	old := s.data.Profiles[pi]
+	s.data.Profiles[pi].Vici = ""
+	if err := s.save(); err != nil {
+		s.data.Profiles[pi] = old
+		return err
+	}
+	return nil
+}

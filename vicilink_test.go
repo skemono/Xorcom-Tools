@@ -135,3 +135,85 @@ func TestMissingViciRights(t *testing.T) {
 		t.Errorf("functions list: %q", m)
 	}
 }
+
+func TestLinkAsks(t *testing.T) {
+	c := pbx.DefaultLinkConfig()
+	c.Site, c.PBXVoiceIP, c.ViciVoiceIP, c.RingGroup = "42", "10.0.0.2", "10.0.0.1", "8100"
+	va, pa := linkAsks(c)
+	if got := strings.Join(va.Probes, " "); got != "94223456789 94255551234 8888428100" {
+		t.Errorf("ring group probes: %q", got)
+	}
+	if pa.RingGroup != "8100" || pa.Site != "42" || pa.ViciVoiceIP != "10.0.0.1" || va.PBXVoiceIP != "10.0.0.2" {
+		t.Errorf("asks: %+v %+v", va, pa)
+	}
+	c.Dest, c.Queue = "queue", "5000"
+	va, pa = linkAsks(c)
+	if va.Probes[2] != "88884250"+"00" || pa.RingGroup != "" {
+		t.Errorf("queue asks: %+v %+v", va, pa)
+	}
+}
+
+func installedFixture(account string) (pbx.ViciState, pbx.LinkPBXState) {
+	c := pbx.DefaultLinkConfig()
+	c.Site, c.PBXVoiceIP, c.ViciVoiceIP, c.Members, c.CosID = "42", "10.0.0.2", "10.0.0.1", []string{"2003"}, 10
+	if account == "" {
+		account = pbx.CarrierAccount(c)
+	}
+	vs := pbx.ViciState{Carriers: []pbx.ViciCarrier{{ID: "x", Name: "XCOM42", Description: pbx.ViciCarrierDesc, Host: "10.0.0.2", Account: account, Dialplan: pbx.CarrierDialplan(c), Active: true}}}
+	return vs, pbx.LinkPBXState{}
+}
+
+func TestViciLinkDistinct(t *testing.T) {
+	vs, ps := installedFixture("")
+	if linked, distinct, site, cfg := installedView(vs, ps, "10.0.0.2"); !linked || distinct || site != "42" || cfg.Site != "42" {
+		t.Errorf("parsed carrier: %v %v %q", linked, distinct, site)
+	}
+	vs, ps = installedFixture("[hand-edited]\n")
+	if linked, distinct, _, _ := installedView(vs, ps, "10.0.0.2"); !linked || !distinct {
+		t.Errorf("edited carrier must be linked and distinto: %v %v", linked, distinct)
+	}
+	if linked, distinct, _, _ := installedView(pbx.ViciState{}, pbx.LinkPBXState{}, "10.0.0.2"); linked || distinct {
+		t.Error("no carrier: not linked, not distinto")
+	}
+}
+
+func TestDefaultLinkConfig(t *testing.T) {
+	ps := pbx.LinkPBXState{HasCC: true, FirewallOn: true, Taken: map[string]bool{"8100": true, "8101": true}}
+	c := defaultLinkConfig(pbx.ViciState{}, ps, true)
+	if c.RingGroup != "8102" || c.Dest != "queue" || !c.Firewall || !c.NTP || c.Site != "10" {
+		t.Errorf("defaults: %+v", c)
+	}
+	c = defaultLinkConfig(pbx.ViciState{}, pbx.LinkPBXState{}, false)
+	if c.RingGroup != "8100" || c.Dest != "ringgroup" || c.Firewall || c.NTP {
+		t.Errorf("plain defaults: %+v", c)
+	}
+}
+
+func TestSameLinkStepsSite(t *testing.T) {
+	a, b := linkPlan(), linkPlan()
+	a.Config.Site, b.Config.Site = "42", "43"
+	if sameLinkSteps(a, b) {
+		t.Error("another site must not match")
+	}
+}
+
+func TestLinkRunningGate(t *testing.T) {
+	s := &ViciLinkService{}
+	s.last = &linkRun{}
+	if err := s.begin(); err != nil || s.last != nil {
+		t.Fatalf("begin must clear the preview: %v", err)
+	}
+	if _, err := s.claim(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.begin(); err == nil || !strings.Contains(err.Error(), "en curso") {
+		t.Errorf("preview while running: %v", err)
+	}
+	if _, err := s.claim(); err == nil {
+		t.Error("second Apply must be refused")
+	}
+	s.release()
+	if err := s.begin(); err != nil {
+		t.Errorf("after release: %v", err)
+	}
+}

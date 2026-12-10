@@ -955,3 +955,19 @@ func RunLink(ctx context.Context, plan LinkPlan, do func(context.Context, LinkSt
 	}
 	return out
 }
+
+// TracedSite finds the site code a PBX holds traces of when the Vici's carrier is gone: a trunk whose peer is
+// vicidial<S> toward the Vici, else a ring group "ViciDIAL <S>".
+func TracedSite(vs ViciState, ps LinkPBXState) (string, bool) {
+	for _, t := range ps.Trunks {
+		if reF04Peer.MatchString(t.Peer) && vs.isVici(t.Host) {
+			return strings.TrimPrefix(t.Peer, "vicidial"), true
+		}
+	}
+	for _, g := range ps.RingGroups {
+		if reF04RG.MatchString(g.Description) {
+			return strings.TrimPrefix(g.Description, "ViciDIAL "), true
+		}
+	}
+	return "", false
+}

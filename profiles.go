@@ -279,3 +279,10 @@ func (s *ProfileService) linkPBX(pbxID, viciID, pbxVoiceIP, viciVoiceIP string) 
 	defer s.mu.Unlock()
 	return s.store.Link(pbxID, viciID, pbxVoiceIP, viciVoiceIP)
 }
+
+// unlinkPBX clears a PBX's saved link to its ViciDial (after Quitar).
+func (s *ProfileService) unlinkPBX(pbxID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.store.Unlink(pbxID)
+}
