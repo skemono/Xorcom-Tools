@@ -6,12 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -637,7 +641,7 @@ func TestPlanUnlink(t *testing.T) {
 			t.Errorf("%s: %s %s", s.Kind, s.Action, s.Status)
 		}
 	}
-	if !reflect.DeepEqual(p.DelUsers, []string{"94201", "94202", "94203"}) || !reflect.DeepEqual(p.Warnings, []string{"la IP del ViciDial se deja en la lista blanca de Intrusion Detection"}) {
+	if !reflect.DeepEqual(p.DelUsers, []string{"94201", "94202", "94203"}) || !reflect.DeepEqual(p.Warnings, []string{"la Xorcom se queda sin fuente de hora (no tiene internet)", "la IP del ViciDial se deja en la lista blanca de Intrusion Detection"}) {
 		t.Errorf("users %v warnings %v", p.DelUsers, p.Warnings)
 	}
 	if p.Config.Site != "42" || p.Config.PBXVoiceIP != "10.0.0.2" || p.Config.ViciVoiceIP != "10.0.0.1" {
@@ -989,7 +993,7 @@ func TestPlanLinkNTPExactAndLeftovers(t *testing.T) {
 	c.NTP = true
 	ps.NTPFile = pbxNTPText("10.0.0.10")
 	vs.NTPFiles["f04-42.conf"] = viciNTPText("42", "10.0.0.2")
-	vs.NTPRules = []string{"10.0.0.2"}
+	vs.NTPRules = map[string]string{"42": "10.0.0.2"}
 	p := mustPlan(t, vs, ps, c)
 	if s := stepOf(p, LkPBXNTP); s.Action != ActChange || s.Status != CbNew {
 		t.Errorf("10.0.0.10 is not 10.0.0.1: %+v", s)
@@ -1025,7 +1029,7 @@ func TestPlanUnlinkRefusesOtherPBX(t *testing.T) {
 
 func TestVerifyLinkRemoveSeesLeftovers(t *testing.T) {
 	vs, ps := installed42()
-	vs.NTPRules = []string{"10.0.0.2"}
+	vs.NTPRules = map[string]string{"42": "10.0.0.2"}
 	un, _ := PlanUnlink(vs, ps, "42")
 	done := append([]LinkStep(nil), un.Steps...)
 	for i := range done {
@@ -1048,7 +1052,7 @@ func TestVerifyLinkRemoveSeesLeftovers(t *testing.T) {
 	vs, ps = installed42() // the carrier itself
 	un, _ = PlanUnlink(vs, ps, "42")
 	vs.NTPFiles["f04-42.conf"] = ""
-	vs.NTPRules = []string{"10.0.0.2"}
+	vs.NTPRules = map[string]string{"42": "10.0.0.2"}
 	vs.Carriers = nil
 	vs.Campaigns, vs.Agents, vs.CampStatuses, vs.Recycles, vs.Users = nil, nil, nil, nil, nil
 	vs.Lists[0].Active = false
@@ -1091,6 +1095,91 @@ func TestInstalledConfigMoHAnyClass(t *testing.T) {
 	}
 }
 
+// ---- final review ----
+
+// gone42 empties the Vici of everything Quitar removes (the list stays, inactive).
+func gone42(vs *ViciState) {
+	vs.Carriers, vs.Campaigns, vs.Agents, vs.CampStatuses, vs.Recycles, vs.Users = nil, nil, nil, nil, nil, nil
+	vs.Lists[0].Active = false
+}
+
+func applied(steps []LinkStep) []LinkStep {
+	out := append([]LinkStep(nil), steps...)
+	for i := range out {
+		out[i].Status = CbApplied
+	}
+	return out
+}
+
+// Only F-04's tagged public.xml lines count: a hand-made NTP rule for the PBX is never planned away nor a leftover.
+func TestHandMadeNTPRuleIgnored(t *testing.T) {
+	st, err := parseViciState(strings.Replace(cannedVici(""), " <!-- utilidades-xorcom f04-42 -->", "", 1), []string{"9425555", "7000"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.NTPRules) != 0 {
+		t.Fatalf("untagged rules are not F-04's: %v", st.NTPRules)
+	}
+	vs, ps := installed42()
+	vs.NTPRules = st.NTPRules
+	un, err := PlanUnlink(vs, ps, "42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := stepOf(un, LkViciNTP); s.Kind != "" {
+		t.Errorf("no quitar step for a hand-made rule: %+v", s)
+	}
+	if s := stepOf(mustPlan(t, vs, ps, cfg42()), LkViciNTP); s.Kind != "" {
+		t.Errorf("NTP off: a hand-made rule is not removed: %+v", s)
+	}
+	// F-04's file is removed; the hand-made rule for the same IP stays and fails nothing
+	vs.NTPFiles["f04-42.conf"] = viciNTPText("42", "10.0.0.2")
+	un, _ = PlanUnlink(vs, ps, "42")
+	done := applied(un.Steps)
+	gone42(&vs)
+	ps.Trunks, ps.RingGroups = nil, nil
+	delete(vs.NTPFiles, "f04-42.conf")
+	for _, s := range VerifyLink(un, done, vs, ps) {
+		if s.Status != CbApplied {
+			t.Errorf("%s: %s %s", s.Kind, s.Status, s.Error)
+		}
+	}
+}
+
+// When the carrier does not parse, Quitar still captures its host, and a tagged rule left behind fails the read-back.
+func TestVerifyLinkRemoveNTPWithoutConfig(t *testing.T) {
+	vs, ps := installed42()
+	vs.Carriers[0].Dialplan += "exten => 1,1,Hangup()\n" // edited by hand: InstalledConfig fails
+	vs.NTPRules = map[string]string{"42": "10.0.0.2"}
+	un, err := PlanUnlink(vs, ps, "42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if un.Config.PBXVoiceIP != "10.0.0.2" || stepOf(un, LkViciNTP).Action != ActRemove {
+		t.Fatalf("the carrier host is captured and the rule planned away: %q %s", un.Config.PBXVoiceIP, planKinds(un))
+	}
+	gone42(&vs)
+	if got := VerifyLink(un, []LinkStep{{Kind: LkViciNTP, Status: CbApplied}}, vs, ps); got[0].Status != CbFailed {
+		t.Errorf("the tagged rule is still there: %+v", got[0])
+	}
+	delete(vs.NTPRules, "42")
+	if got := VerifyLink(un, []LinkStep{{Kind: LkViciNTP, Status: CbApplied}}, vs, ps); got[0].Status != CbApplied {
+		t.Errorf("gone: %+v", got[0])
+	}
+}
+
+func TestPlanUnlinkWarnsXorcomClock(t *testing.T) {
+	vs, ps := installed42()
+	const warn = "la Xorcom se queda sin fuente de hora (no tiene internet)"
+	if un, _ := PlanUnlink(vs, ps, "42"); slices.Contains(un.Warnings, warn) {
+		t.Errorf("no NTP file, no warning: %v", un.Warnings)
+	}
+	ps.NTPFile = pbxNTPText("10.0.0.1")
+	if un, _ := PlanUnlink(vs, ps, "42"); stepOf(un, LkPBXNTP).Action != ActRemove || !slices.Contains(un.Warnings, warn) {
+		t.Errorf("warnings %v", un.Warnings)
+	}
+}
+
 // ---- Vici-side writes (Task 7) ----
 
 // viciLab is a Vici that answers per the admin contract: an httptest web/API and a fake SSH for SQL and scripts.
@@ -1106,6 +1195,7 @@ type viciLab struct {
 	refuse   map[string]string // "POST 241111111111" -> reply text
 	campRow  func() string     // `SELECT * FROM vicidial_campaigns` reply
 	fwUp     bool              // `firewall-cmd --state` says running
+	richErr  string            // stderr of a failing `firewall-cmd --add/--remove-rich-rule` ("" = it succeeds)
 	w        *ViciWriter
 }
 
@@ -1186,6 +1276,8 @@ func newViciLab(t *testing.T) *viciLab {
 				return "", "", 124
 			}
 			return "running\n", "", 0
+		case strings.Contains(cmd, "-rich-rule=") && l.richErr != "":
+			return "", l.richErr, 11
 		}
 		return "", "", 0
 	})
@@ -1405,6 +1497,11 @@ func TestViciWriterRemoveSteps(t *testing.T) {
 	}
 }
 
+const (
+	richAdd    = `timeout 30 firewall-cmd --zone=public --add-rich-rule='rule family="ipv4" source address="10.0.0.2" service name="ntp" accept'`
+	richRemove = `timeout 30 firewall-cmd --zone=public --remove-rich-rule='rule family="ipv4" source address="10.0.0.2" service name="ntp" accept'`
+)
+
 func TestViciNTPInstallScript(t *testing.T) {
 	l := newViciLab(t)
 	warn, err := ViciNTPInstall(context.Background(), l.w.v, l.w.sec, "42", "10.0.0.2")
@@ -1415,19 +1512,65 @@ func TestViciNTPInstallScript(t *testing.T) {
 	for _, w := range []string{
 		"f=/etc/chrony.d/f04-42.conf", "# Utilidades XORCOM F-04, sitio %s\\nallow %s\\n' 42 10.0.0.2", "systemctl restart chronyd",
 		`bak="$x.bak-f04-42-$(date +%Y%m%d%H%M)"`, `cp -p "$x" "$bak"`,
-		`<rule family="ipv4"><source address="10.0.0.2"/><service name="ntp"/><accept/></rule> <!-- utilidades-xorcom f04-42 -->`,
-		`grep -qF -- '<!-- utilidades-xorcom f04-42 -->'`, "xmllint --noout", "python3 -c", "xml.dom.minidom", `cat "$bak" > "$x"`, "exit 1",
+		`grep -qxF -- '  <rule family="ipv4"><source address="10.0.0.2"/><service name="ntp"/><accept/></rule> <!-- utilidades-xorcom f04-42 -->'`,
+		`-v t='<!-- utilidades-xorcom f04-42 -->' 'index($0, t) { next }`, "xmllint --noout", "python3 -c", "xml.dom.minidom", `cat "$bak" > "$x"`, "exit 1",
 	} {
 		if !strings.Contains(sc, w) {
 			t.Errorf("script lacks %q:\n%s", w, sc)
 		}
 	}
+	if strings.Contains(sc, `grep -qF -- '<!-- utilidades-xorcom f04-42 -->'`) {
+		t.Errorf("a tagged line of the site is replaced, never a reason to skip:\n%s", sc)
+	}
 	if strings.Index(sc, "xmllint") > strings.Index(sc, `cat "$bak" > "$x"`) || !strings.Contains(sc, `<\/zone>`) {
 		t.Errorf("validation must come before the restore branch:\n%s", sc)
 	}
-	// only fixed words, digits and the IP reach a command line
-	if got := strings.Join(l.cmds, "|"); got != "bash -s|timeout 5 firewall-cmd --state|firewall-cmd --reload" {
+	// no reload of the shared firewall: the runtime gets the same rule; only fixed words and the IP reach a command line
+	if got := strings.Join(l.cmds, "|"); got != "bash -s|timeout 5 firewall-cmd --state|"+richAdd {
 		t.Errorf("commands: %s", got)
+	}
+	// a rule already in the runtime is no failure
+	l.cmds, l.richErr = nil, "Error: ALREADY_ENABLED: rule family=ipv4"
+	if warn, err := ViciNTPInstall(context.Background(), l.w.v, l.w.sec, "42", "10.0.0.2"); err != nil || warn != "" {
+		t.Fatalf("already enabled: %q %v", warn, err)
+	}
+	l.richErr = "Error: INVALID_RULE"
+	if _, err := ViciNTPInstall(context.Background(), l.w.v, l.w.sec, "42", "10.0.0.2"); err == nil || !strings.Contains(err.Error(), "INVALID_RULE") {
+		t.Fatalf("any other refusal fails: %v", err)
+	}
+}
+
+// The public.xml edit replaces a stale line of the site, leaves every other line alone and does nothing on a re-run.
+func TestViciRuleEditReplacesStaleLine(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh to run the edit")
+	}
+	dir := t.TempDir()
+	head := "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<zone>\n  <service name=\"ssh\"/>\n"
+	hand := `  <rule family="ipv4"><source address="10.0.0.2"/><service name="ntp"/><accept/></rule>` + "\n"
+	other := `  <rule family="ipv4"><source address="10.0.0.7"/><service name="ntp"/><accept/></rule> <!-- utilidades-xorcom f04-43 -->` + "\n"
+	stale := `  <rule family="ipv4"><source address="10.0.0.9"/><service name="ntp"/><accept/></rule> <!-- utilidades-xorcom f04-42 -->` + "\n"
+	fresh := `  <rule family="ipv4"><source address="10.0.0.2"/><service name="ntp"/><accept/></rule> <!-- utilidades-xorcom f04-42 -->` + "\n"
+	f := filepath.Join(dir, "public.xml")
+	if err := os.WriteFile(f, []byte(head+stale+hand+other+"</zone>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := func() string {
+		cmd := exec.Command(sh, "-s")
+		cmd.Dir, cmd.Stdin = dir, strings.NewReader("x=public.xml\n"+viciRuleEdit("42", "10.0.0.2")+"\n")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		b, _ := os.ReadFile(f)
+		return string(b)
+	}
+	want := head + hand + other + fresh + "</zone>\n"
+	if got := run(); got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+	if got := run(); got != want {
+		t.Fatalf("a re-run must change nothing:\n%s", got)
 	}
 }
 
@@ -1438,13 +1581,20 @@ func TestViciNTPInstallFirewalldDown(t *testing.T) {
 	if err != nil || warn != "firewalld no responde: se agregó una regla nft temporal; se pierde al reiniciar" {
 		t.Fatalf("%q %v", warn, err)
 	}
-	last := l.cmds[len(l.cmds)-1]
-	if last != `nft add rule inet firewalld filter_IN_public_allow ip saddr 10.0.0.2 udp dport 123 accept comment "f04-42"` {
-		t.Errorf("last command: %s", last)
+	if got := strings.Join(l.cmds, "|"); got != "bash -s|timeout 5 firewall-cmd --state|bash -s" {
+		t.Errorf("commands: %s", got)
+	}
+	// a re-run never adds a second rule for the site and IP; a rule of the site toward another IP is replaced
+	nft := l.scripts[1]
+	check := `if ! nft list chain inet firewalld filter_IN_public_allow 2>/dev/null | grep -F 'comment "f04-42"' | grep -qF 'ip saddr 10.0.0.2 '; then`
+	add := `nft add rule inet firewalld filter_IN_public_allow ip saddr 10.0.0.2 udp dport 123 accept comment '"f04-42"' || exit 1`
+	drop := `comment "f04-42" # handle \([0-9][0-9]*\)$/\1/p'); do nft delete rule inet firewalld filter_IN_public_allow handle $h; done`
+	if i, j, k := strings.Index(nft, check), strings.Index(nft, drop), strings.Index(nft, add); i < 0 || j < i || k < j {
+		t.Errorf("nft script:\n%s", nft)
 	}
 	for _, c := range l.cmds {
 		if strings.Contains(c, "--reload") {
-			t.Errorf("no reload while firewalld is down: %s", c)
+			t.Errorf("no reload: %s", c)
 		}
 	}
 	if _, err := ViciNTPInstall(context.Background(), l.w.v, l.w.sec, "42", "10.0.0.2; rm"); err == nil {
@@ -1463,15 +1613,47 @@ func TestViciNTPRemove(t *testing.T) {
 			t.Errorf("script lacks %q:\n%s", w, sc)
 		}
 	}
-	if got := strings.Join(l.cmds, "|"); got != "bash -s|timeout 5 firewall-cmd --state|firewall-cmd --reload" {
+	if got := strings.Join(l.cmds, "|"); got != "bash -s|timeout 5 firewall-cmd --state|"+richRemove {
 		t.Errorf("commands: %s", got)
 	}
-	l.fwUp, l.cmds, l.scripts = false, nil, nil
-	if _, err := ViciNTPRemove(context.Background(), l.w.v, l.w.sec, "42", "10.0.0.2"); err != nil {
-		t.Fatal(err)
+	l.cmds, l.richErr = nil, "Error: NOT_ENABLED: rule family=ipv4"
+	if warn, err := ViciNTPRemove(context.Background(), l.w.v, l.w.sec, "42", "10.0.0.2"); err != nil || warn != "" {
+		t.Fatalf("a rule already gone from the runtime is no failure: %q %v", warn, err)
+	}
+	l.fwUp, l.cmds, l.scripts, l.richErr = false, nil, nil, ""
+	warn, err := ViciNTPRemove(context.Background(), l.w.v, l.w.sec, "42", "10.0.0.2")
+	if err != nil || !strings.Contains(warn, "firewalld no responde") || !strings.Contains(warn, "hasta que firewalld se reinicie") {
+		t.Fatalf("firewalld down: %q %v", warn, err)
 	}
 	if len(l.scripts) != 2 || !strings.Contains(l.scripts[1], `comment "f04-42" # handle`) || !strings.Contains(l.scripts[1], "nft delete rule inet firewalld filter_IN_public_allow handle") {
 		t.Errorf("the temporary nft rule must be deleted by its handle: %v", l.scripts)
+	}
+	for _, c := range l.cmds {
+		if strings.Contains(c, "firewall-cmd --") && c != "timeout 5 firewall-cmd --state" {
+			t.Errorf("firewalld is down: %s", c)
+		}
+	}
+}
+
+// An SSH failure while asking firewalld is an error, never "firewalld is down".
+func TestFirewalldStateSSHFailure(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	w := &ViciWriter{v: viciProfileFor(t, "", sshProfile(t, addr, "SHA256:x")), sec: ViciSecrets{SSH: "pw"}}
+	if up, err := w.firewalldUp(context.Background()); err == nil || up {
+		t.Fatalf("up %v err %v", up, err)
+	}
+	if _, err := ViciNTPRemove(context.Background(), w.v, w.sec, "42", "10.0.0.2"); err == nil {
+		t.Fatal("no SSH: no removal and no nft fallback")
+	}
+	l := newViciLab(t) // a firewall-cmd that answers "not running" is down
+	l.fwUp = false
+	if up, err := l.w.firewalldUp(context.Background()); err != nil || up {
+		t.Fatalf("not running: up %v err %v", up, err)
 	}
 }
 
@@ -1902,7 +2084,7 @@ func TestPBXNTPInstallScript(t *testing.T) {
 		t.Fatalf("warn %q err %v", warn, err)
 	}
 	for _, s := range []string{"/etc/chrony/conf.d/f04-vici.conf", pbxNTPText("10.0.0.1"), "date +%s", "/proc/uptime",
-		"systemctl restart chrony", "chronyc waitsync 10 1", "core show channels count"} {
+		"systemctl restart chrony", "chronyc waitsync 10 1 >/dev/null 2>&1 || echo NOSYNC", "core show channels count"} {
 		if !strings.Contains(script, s) {
 			t.Errorf("script lacks %q", s)
 		}
@@ -1921,11 +2103,15 @@ func TestPBXNTPInstallScript(t *testing.T) {
 }
 
 func TestPBXNTPInstallWarnsWithCalls(t *testing.T) {
+	const nosync = "chrony no confirmó la hora del ViciDial: el salto del reloj puede no estar medido; si el reloj retrocedió, ejecute «sip reload» a mano"
 	var script string
 	for reply, want := range map[string]string{
 		"STEP -42\nBUSY\n":   "el reloj retrocedió 42 s y hay llamadas activas: ejecute «sip reload» cuando estén en 0",
 		"STEP -42\nRELOAD\n": "",
-		"STEP 3\n":            "",
+		"STEP 3\n":           "",
+		// chrony never confirmed the sync: the step may be unmeasured
+		"NOSYNC\nSTEP 0\n":         nosync,
+		"NOSYNC\nSTEP -42\nBUSY\n": "el reloj retrocedió 42 s y hay llamadas activas: ejecute «sip reload» cuando estén en 0; " + nosync,
 	} {
 		warn, err := PBXNTPInstall(context.Background(), ntpPBX(t, reply, &script), Secrets{SSH: "pw"}, "10.0.0.1")
 		if err != nil || warn != want {

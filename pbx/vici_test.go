@@ -397,7 +397,8 @@ func cannedVici(drop string) string {
 		{"route", "10.0.0.2 dev eth0 src 10.0.0.1 uid 0\n    cache\n"},
 		{"firewall", "running\n"},
 		{"ntpfiles", "f04-42.conf\t" + base64.StdEncoding.EncodeToString([]byte("server 10.0.0.2\n")) + "\n"},
-		{"ntprules", `<rule family="ipv4"><source address="10.0.0.2"/><service name="ntp"/><accept/></rule>` + "\n"},
+		{"ntprules", `  <rule family="ipv4"><source address="10.0.0.2"/><service name="ntp"/><accept/></rule> <!-- utilidades-xorcom f04-42 -->` + "\n" +
+			`  <rule family="ipv4"><source address="10.0.0.5"/><service name="ntp"/><accept/></rule>` + "\n"}, // a hand-made rule is not F-04's
 		{"probe 9425555", "[ Context 'default' created by 'pbx_config' ]\n  '_942X.' =>           1. AGI(agi://127.0.0.1:4577/call_log)\n                       2. Hangup()\n"},
 		{"probe 7000", "There is no existence of '7000@default'\n"},
 		{"peer", "  Name       : xorcom42\n  Addr->IP     : 10.0.0.2:5060\n  Status       : OK (2 ms)\n"},
@@ -449,7 +450,7 @@ func TestParseViciState(t *testing.T) {
 	if !reflect.DeepEqual(st.CallTimes, []string{"24hours", "9am-9pm"}) || !reflect.DeepEqual(st.Sounds, []string{"Hola", "adios", "hola"}) {
 		t.Errorf("call times %v sounds %v", st.CallTimes, st.Sounds)
 	}
-	if st.LiveCalls["F04C42"] != 2 || !st.FirewalldUp || st.NTPFiles["f04-42.conf"] != "server 10.0.0.2\n" || !reflect.DeepEqual(st.NTPRules, []string{"10.0.0.2"}) {
+	if st.LiveCalls["F04C42"] != 2 || !st.FirewalldUp || st.NTPFiles["f04-42.conf"] != "server 10.0.0.2\n" || !reflect.DeepEqual(st.NTPRules, map[string]string{"42": "10.0.0.2"}) {
 		t.Errorf("live %v fw %v ntp %v %v", st.LiveCalls, st.FirewalldUp, st.NTPFiles, st.NTPRules)
 	}
 	if !reflect.DeepEqual(st.Probes["9425555"], []string{"_942X."}) || len(st.Probes["7000"]) != 0 || len(st.Probes) != 2 {
@@ -476,7 +477,8 @@ func TestReadViciStateOneSession(t *testing.T) {
 		t.Fatalf("one SSH session running the script from stdin, got %q", cmds)
 	}
 	for _, s := range []string{"ip route get 10.0.0.2", `dialplan show 9425555@default`, `dialplan show 7000@default`, `sip show peer xorcom42`,
-		"timeout 5 firewall-cmd --state", "REGEXP_SUBSTR(account_entry, '(?m)^host=.*$')", "<<'SQL'", "sounds_web_directory"} {
+		"timeout 5 firewall-cmd --state", "REGEXP_SUBSTR(account_entry, '(?m)^host=.*$')", "<<'SQL'", "sounds_web_directory",
+		"grep -F 'utilidades-xorcom f04-' /etc/firewalld/zones/public.xml"} {
 		if !strings.Contains(script, s) {
 			t.Errorf("script lacks %q", s)
 		}

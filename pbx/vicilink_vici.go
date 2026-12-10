@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
 
 // ViciWriter runs the Vici-side steps of a LinkPlan: admin.php forms for carrier, campaign, status, recycle
@@ -483,35 +485,68 @@ func (w *ViciWriter) ssh(ctx context.Context, cmd string) (string, error) {
 	return SSHRun(ctx, w.v.SSHTarget(), w.sec.SSH, w.sec.SSHKey, cmd)
 }
 
-// ViciNTPInstall lets the PBX ask the Vici for the time: a chrony allow line and a firewalld rule.
+// viciRuleEdit puts the site's tagged NTP rule for pbxIP in public.xml ($x): a line of the site toward another
+// address is replaced, and the exact line already there means nothing to do.
+func viciRuleEdit(site, pbxIP string) string {
+	tag := viciRuleTag(site)
+	line := `  <rule family="ipv4"><source address="` + pbxIP + `"/><service name="ntp"/><accept/></rule> ` + tag
+	return `if ! grep -qxF -- '` + line + `' "$x"; then
+  awk -v l='` + line + `' -v t='` + tag + `' 'index($0, t) { next } /<\/zone>/ && !d { print l; d=1 } { print }' "$x" > "$x.new" && cat "$x.new" > "$x"; rm -f "$x.new"
+fi`
+}
+
+const nftChain = "inet firewalld filter_IN_public_allow"
+
+// nftDropSite is a script line deleting the site's temporary nft rules, found by their comment.
+func nftDropSite(site string) string {
+	return `for h in $(nft -a list chain ` + nftChain + ` 2>/dev/null | sed -n 's/.*comment "f04-` + site + `" # handle \([0-9][0-9]*\)$/\1/p'); do nft delete rule ` + nftChain + ` handle $h; done`
+}
+
+// richRule adds (op --add-rich-rule) or removes (--remove-rich-rule) F-04's NTP rule in firewalld's runtime,
+// the twin of the public.xml line, without reloading the shared firewall. Already there, or already gone, is fine.
+func (w *ViciWriter) richRule(ctx context.Context, op, pbxIP string) error {
+	_, err := w.ssh(ctx, `timeout 30 firewall-cmd --zone=public `+op+`='rule family="ipv4" source address="`+pbxIP+`" service name="ntp" accept'`)
+	if err != nil && !strings.Contains(err.Error(), "ALREADY_ENABLED") && !strings.Contains(err.Error(), "NOT_ENABLED") {
+		return fmt.Errorf("no se pudo cambiar la regla de hora en el firewall del ViciDial: %w", err)
+	}
+	return nil
+}
+
+// ViciNTPInstall lets the PBX ask the Vici for the time: a chrony allow line, the tagged rule in public.xml,
+// and the same rule in the running firewall (firewalld's runtime, else a temporary nft rule).
 func ViciNTPInstall(ctx context.Context, v ViciProfile, sec ViciSecrets, site, pbxIP string) (string, error) {
 	if err := viciNTPCheck(site, pbxIP); err != nil {
 		return "", err
 	}
 	w := &ViciWriter{v: v, sec: sec}
-	line := `  <rule family="ipv4"><source address="` + pbxIP + `"/><service name="ntp"/><accept/></rule> ` + viciRuleTag(site)
 	script := `f=` + viciChronyDir + `/f04-` + site + `.conf
 printf '# Utilidades XORCOM F-04, sitio %s\nallow %s\n' ` + site + ` ` + pbxIP + ` > "$f" || exit 1
 systemctl restart chronyd || exit 1
-` + viciXMLEdit(site, `if ! grep -qF -- '`+viciRuleTag(site)+`' "$x"; then
-  awk -v l='`+line+`' '/<\/zone>/ && !d { print l; d=1 } { print }' "$x" > "$x.new" && cat "$x.new" > "$x"; rm -f "$x.new"
-fi`)
+` + viciXMLEdit(site, viciRuleEdit(site, pbxIP))
 	if _, err := SSHExec(ctx, v.SSHTarget(), sec.SSH, sec.SSHKey, "bash -s", strings.NewReader(script)); err != nil {
 		return "", fmt.Errorf("no se pudo configurar la hora en el ViciDial: %w", err)
 	}
-	if w.firewalldUp(ctx) {
-		if _, err := w.ssh(ctx, "firewall-cmd --reload"); err != nil {
-			return "", fmt.Errorf("no se pudo recargar el firewall del ViciDial: %w", err)
-		}
-		return "", nil
+	up, err := w.firewalldUp(ctx)
+	if err != nil {
+		return "", err
 	}
-	if _, err := w.ssh(ctx, `nft add rule inet firewalld filter_IN_public_allow ip saddr `+pbxIP+` udp dport 123 accept comment "f04-`+site+`"`); err != nil {
+	if up {
+		return "", w.richRule(ctx, "--add-rich-rule", pbxIP)
+	}
+	// one rule per site and address: a re-run adds nothing, a rule of the site toward another address is replaced
+	nft := `if ! nft list chain ` + nftChain + ` 2>/dev/null | grep -F 'comment "f04-` + site + `"' | grep -qF 'ip saddr ` + pbxIP + ` '; then
+  ` + nftDropSite(site) + `
+  nft add rule ` + nftChain + ` ip saddr ` + pbxIP + ` udp dport 123 accept comment '"f04-` + site + `"' || exit 1
+fi
+`
+	if _, err := SSHExec(ctx, v.SSHTarget(), sec.SSH, sec.SSHKey, "bash -s", strings.NewReader(nft)); err != nil {
 		return "", fmt.Errorf("no se pudo abrir el puerto de hora en el ViciDial: %w", err)
 	}
 	return "firewalld no responde: se agregó una regla nft temporal; se pierde al reiniciar", nil
 }
 
-// ViciNTPRemove undoes ViciNTPInstall. pbxIP may be empty (it is not needed to find F-04's lines).
+// ViciNTPRemove undoes ViciNTPInstall. pbxIP may be empty (it is not needed to find F-04's lines; without it
+// the runtime rule cannot be named).
 func ViciNTPRemove(ctx context.Context, v ViciProfile, sec ViciSecrets, site, pbxIP string) (string, error) {
 	if !reSite.MatchString(site) || (pbxIP != "" && !isIPv4(pbxIP)) {
 		return "", errors.New("sitio o IP inválidos para la hora del ViciDial")
@@ -523,24 +558,32 @@ systemctl restart chronyd || exit 1
 	if _, err := SSHExec(ctx, v.SSHTarget(), sec.SSH, sec.SSHKey, "bash -s", strings.NewReader(script)); err != nil {
 		return "", fmt.Errorf("no se pudo quitar la hora del ViciDial: %w", err)
 	}
-	if w.firewalldUp(ctx) {
-		if _, err := w.ssh(ctx, "firewall-cmd --reload"); err != nil {
-			return "", fmt.Errorf("no se pudo recargar el firewall del ViciDial: %w", err)
-		}
-		return "", nil
+	up, err := w.firewalldUp(ctx)
+	if err != nil {
+		return "", err
 	}
-	// firewalld is down: the rule, if any, is a temporary nft one; delete it by its handle
-	del := `for h in $(nft -a list chain inet firewalld filter_IN_public_allow 2>/dev/null | sed -n 's/.*comment "f04-` + site + `" # handle \([0-9][0-9]*\)$/\1/p'); do nft delete rule inet firewalld filter_IN_public_allow handle $h; done`
-	if _, err := SSHExec(ctx, v.SSHTarget(), sec.SSH, sec.SSHKey, "bash -s", strings.NewReader(del+"\n")); err != nil {
+	if up {
+		if pbxIP == "" {
+			return "no se conoce la IP de la PBX: la regla de hora puede seguir activa en firewalld hasta que se reinicie", nil
+		}
+		return "", w.richRule(ctx, "--remove-rich-rule", pbxIP)
+	}
+	// firewalld is down: delete the temporary nft rule; a runtime rule firewalld added stays until it restarts
+	if _, err := SSHExec(ctx, v.SSHTarget(), sec.SSH, sec.SSHKey, "bash -s", strings.NewReader(nftDropSite(site)+"\n")); err != nil {
 		return "", fmt.Errorf("no se pudo quitar la regla temporal del ViciDial: %w", err)
 	}
-	return "", nil
+	return "firewalld no responde: se quitó la regla nft temporal; la regla de hora puede seguir activa hasta que firewalld se reinicie", nil
 }
 
-// firewalldUp is `firewall-cmd --state` answering "running" within 5 s; anything else counts as down.
-func (w *ViciWriter) firewalldUp(ctx context.Context) bool {
+// firewalldUp is `firewall-cmd --state` answering "running" within 5 s. Any other answer (not running, timed
+// out, no firewall-cmd) is "down"; an SSH failure is an error, never "down".
+func (w *ViciWriter) firewalldUp(ctx context.Context) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	out, err := w.ssh(ctx, "timeout 5 firewall-cmd --state")
-	return err == nil && strings.TrimSpace(out) == "running"
+	var exit *ssh.ExitError
+	if err != nil && !errors.As(err, &exit) {
+		return false, fmt.Errorf("no se pudo consultar el firewall del ViciDial: %w", err)
+	}
+	return err == nil && strings.TrimSpace(out) == "running", nil
 }

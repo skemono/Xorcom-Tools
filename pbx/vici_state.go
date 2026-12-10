@@ -93,7 +93,7 @@ type ViciState struct {
 	Sounds       []string            `json:"sounds"`
 	LiveCalls    map[string]int      `json:"liveCalls"`
 	NTPFiles     map[string]string   `json:"ntpFiles"` // "f04-42.conf" -> content
-	NTPRules     []string            `json:"ntpRules"` // public.xml source addresses with service ntp
+	NTPRules     map[string]string   `json:"ntpRules"` // site -> PBX address of F-04's tagged public.xml rule
 	FirewalldUp  bool                `json:"firewalldUp"`
 	Probes       map[string][]string `json:"probes"`   // number -> matching patterns in default
 	Peer         string              `json:"peer"`     // `sip show peer xorcom<Site>`: Status ("OK (2 ms)", "UNREACHABLE", "")
@@ -176,7 +176,8 @@ for r in /srv/www/htdocs /var/www/html; do if [ -n "$d" ] && [ -d "$r/$d" ]; the
 	shSection(&b, "firewall", `o=$(timeout 5 firewall-cmd --state 2>&1); rc=$?
 if [ $rc -eq 127 ]; then echo "not running"; elif [ $rc -eq 124 ]; then echo "no responde"; elif [ $rc -eq 0 ] || [ "$o" = "not running" ]; then echo "$o"; else echo '`+sectionMark+`error firewall'; fi`)
 	shSection(&b, "ntpfiles", `for f in `+viciChronyDir+`/f04-*.conf; do [ -e "$f" ] && printf '%s\t%s\n' "${f##*/}" "$(base64 -w0 "$f")"; done; true`)
-	shSection(&b, "ntprules", `grep 'service name="ntp"' /etc/firewalld/zones/public.xml 2>/dev/null; true`)
+	// only F-04's own lines: a hand-made NTP rule is never F-04's to count or remove
+	shSection(&b, "ntprules", `grep -F 'utilidades-xorcom f04-' /etc/firewalld/zones/public.xml 2>/dev/null; true`)
 	for _, n := range a.Probes {
 		shSection(&b, "probe "+n, `asterisk -rx "dialplan show `+n+`@default"`)
 	}
@@ -208,7 +209,7 @@ var (
 	reSrc     = regexp.MustCompile(`\bsrc ([0-9.]+)`)
 	rePeerSt  = regexp.MustCompile(`(?m)^\s*Status\s*:\s*(.*?)\s*$`)
 	rePeerIP  = regexp.MustCompile(`(?m)^\s*Addr->IP\s*:\s*([0-9.]+):`)
-	reNTPRule = regexp.MustCompile(`<source address="([^"]+)"`)
+	reNTPRule = regexp.MustCompile(`<source address="([0-9.]+)"/>.*<service name="ntp"/>.*<!-- utilidades-xorcom f04-([0-9]{2}) -->`)
 	reDialPat = regexp.MustCompile(`(?m)^\s*'([^']+)'\s*=>`)
 )
 
@@ -254,7 +255,7 @@ func parseViciState(out string, probes []string) (ViciState, error) {
 	if err := needSections(sec, "del ViciDial", need...); err != nil {
 		return ViciState{}, err
 	}
-	st := ViciState{UserNames: map[string]string{}, LiveCalls: map[string]int{}, NTPFiles: map[string]string{}, Probes: map[string][]string{}}
+	st := ViciState{UserNames: map[string]string{}, LiveCalls: map[string]int{}, NTPFiles: map[string]string{}, NTPRules: map[string]string{}, Probes: map[string][]string{}}
 	servers := parseBatch(sec["server"])
 	if len(servers) > 1 {
 		return ViciState{}, errors.New("el ViciDial tiene varios servidores: no soportado")
@@ -324,7 +325,7 @@ func parseViciState(out string, probes []string) (ViciState, error) {
 	}
 	for _, line := range strings.Split(sec["ntprules"], "\n") {
 		if m := reNTPRule.FindStringSubmatch(line); m != nil {
-			st.NTPRules = append(st.NTPRules, m[1])
+			st.NTPRules[m[2]] = m[1]
 		}
 	}
 	for _, n := range probes {

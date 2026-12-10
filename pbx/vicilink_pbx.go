@@ -495,7 +495,8 @@ func (cp *PortalSession) setFirewall(ctx context.Context, ip string, add, on boo
 
 // PBXNTPInstall points the PBX's chrony at the Vici, restarts it and waits for sync. It measures how far
 // the clock stepped (wall clock minus uptime); a step below -10 s makes Asterisk's SIP timers misfire, so
-// with no active calls it runs "sip reload", otherwise it returns a warning. viciIP must be an IPv4.
+// with no active calls it runs "sip reload", otherwise it returns a warning. When chrony never confirms the sync
+// the step may be unmeasured, which is a warning too. viciIP must be an IPv4.
 func PBXNTPInstall(ctx context.Context, p Profile, sec Secrets, viciIP string) (string, error) {
 	if !isIPv4(viciIP) {
 		return "", errors.New("IP inválida para la hora de la PBX")
@@ -505,7 +506,7 @@ mkdir -p "$(dirname "$f")" && cat > "$f" <<'F04EOF' || exit 1
 ` + pbxNTPText(viciIP) + `F04EOF
 w1=$(date +%s); u1=$(cut -d' ' -f1 /proc/uptime)
 systemctl restart chrony || exit 1
-chronyc waitsync 10 1 >/dev/null 2>&1
+chronyc waitsync 10 1 >/dev/null 2>&1 || echo NOSYNC
 w2=$(date +%s); u2=$(cut -d' ' -f1 /proc/uptime)
 step=$(awk -v a="$w1" -v b="$w2" -v c="$u1" -v d="$u2" 'BEGIN { printf "%d", (b - a) - (d - c) }')
 echo "STEP $step"
@@ -524,10 +525,14 @@ fi
 	} else {
 		return "", errors.New("la PBX no informó el salto del reloj")
 	}
+	var warn []string
 	if step < -10 && strings.Contains(out, "BUSY") {
-		return fmt.Sprintf("el reloj retrocedió %d s y hay llamadas activas: ejecute «sip reload» cuando estén en 0", -step), nil
+		warn = append(warn, fmt.Sprintf("el reloj retrocedió %d s y hay llamadas activas: ejecute «sip reload» cuando estén en 0", -step))
 	}
-	return "", nil
+	if strings.Contains(out, "NOSYNC") {
+		warn = append(warn, "chrony no confirmó la hora del ViciDial: el salto del reloj puede no estar medido; si el reloj retrocedió, ejecute «sip reload» a mano")
+	}
+	return strings.Join(warn, "; "), nil
 }
 
 // PBXNTPRemove deletes F-04's chrony file and restarts chrony.

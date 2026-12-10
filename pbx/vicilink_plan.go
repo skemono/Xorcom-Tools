@@ -40,6 +40,7 @@ const (
 	linkInList        = "ya estaba en la lista"
 	linkIntrusionKept = "la IP del ViciDial se deja en la lista blanca de Intrusion Detection"
 	linkStopFirst     = "detenga la campaña en F-05"
+	linkXorcomClock   = "la Xorcom se queda sin fuente de hora (no tiene internet)"
 )
 
 // LinkStep is one line of the plan. Box is "vici" or "pbx".
@@ -586,13 +587,10 @@ func planSteps(vs ViciState, ps LinkPBXState, c LinkConfig) LinkPlan {
 	}
 	add(piece(LkAgent, "Remote agent "+userID(S, 1), ag != nil, fmt.Sprintf("%d líneas hacia %s, inactivo", c.Lines, conf), d, block))
 
-	// Vici NTP
+	// Vici NTP: F-04's rule is the public.xml line tagged with the site
 	ntpName := "f04-" + S + ".conf"
 	file, hasFile := vs.NTPFiles[ntpName]
-	rule := false
-	for _, r := range vs.NTPRules {
-		rule = rule || r == c.PBXVoiceIP
-	}
+	rule := vs.NTPRules[S] == c.PBXVoiceIP
 	switch {
 	case c.NTP:
 		d = diff{}
@@ -600,7 +598,7 @@ func planSteps(vs ViciState, ps LinkPBXState, c LinkConfig) LinkPlan {
 			d.set("hora", "incompleta", "allow "+c.PBXVoiceIP)
 		}
 		add(piece(LkViciNTP, "Hora para la PBX en el Vici", hasFile, "allow "+c.PBXVoiceIP, d, ""))
-	case hasFile || (owned && rule):
+	case hasFile || vs.NTPRules[S] != "":
 		add(gone(LkViciNTP, ActRemove, "Hora para la PBX en el Vici", ntpName))
 	}
 
@@ -783,6 +781,12 @@ func PlanUnlink(vs ViciState, ps LinkPBXState, site string) (LinkPlan, error) {
 		plan.Config = c
 	}
 	plan.Config.Site = site
+	// the PBX address the Vici's NTP rule allows, for the rule's runtime twin and the read-back: the carrier's
+	// host (the carrier may not parse), else the tagged rule's own
+	plan.Config.PBXVoiceIP = vs.NTPRules[site]
+	if cr != nil {
+		plan.Config.PBXVoiceIP = cr.Host
+	}
 	add := func(s LinkStep) { plan.Steps = append(plan.Steps, s) }
 
 	var trunk *XTrunk
@@ -793,6 +797,7 @@ func PlanUnlink(vs ViciState, ps LinkPBXState, site string) (LinkPlan, error) {
 	}
 	if cur := strings.TrimSpace(ps.NTPFile); cur != "" {
 		add(gone(LkPBXNTP, ActRemove, "Hora desde el Vici", cur))
+		plan.Warnings = append(plan.Warnings, linkXorcomClock)
 	}
 	for _, w := range ps.Firewall {
 		if w.Description == ViciCarrierDesc && vs.isVici(w.Host) {
@@ -806,7 +811,7 @@ func PlanUnlink(vs ViciState, ps LinkPBXState, site string) (LinkPlan, error) {
 	if trunk != nil {
 		add(gone(LkTrunk, ActRemove, "Troncal "+trunk.Description, "hacia "+trunk.Host))
 	}
-	if f := "f04-" + site + ".conf"; vs.hasNTPFile(f) || cr != nil && vs.hasRule(cr.Host) {
+	if f := "f04-" + site + ".conf"; vs.hasNTPFile(f) || vs.NTPRules[site] != "" {
 		add(gone(LkViciNTP, ActRemove, "Hora para la PBX en el Vici", f))
 	}
 	if cr != nil {
@@ -851,15 +856,6 @@ func PlanUnlink(vs ViciState, ps LinkPBXState, site string) (LinkPlan, error) {
 		}
 	}
 	return plan, nil
-}
-
-func (vs ViciState) hasRule(host string) bool {
-	for _, r := range vs.NTPRules {
-		if r == host {
-			return true
-		}
-	}
-	return false
 }
 
 // VerifyLink stamps each applied step from the read-back: a step whose effect is not there fails.
@@ -907,7 +903,8 @@ func VerifyLink(plan LinkPlan, steps []LinkStep, vs ViciState, ps LinkPBXState) 
 		for _, st := range vs.CampStatuses {
 			still(LkCampStatus, st.Campaign == camp && st.Status == "SINAG")
 		}
-		still(LkViciNTP, vs.hasNTPFile("f04-"+site+".conf") || vs.hasRule(plan.Config.PBXVoiceIP))
+		// any line still tagged with the site, whatever its address (the plan's may be empty)
+		still(LkViciNTP, vs.hasNTPFile("f04-"+site+".conf") || vs.NTPRules[site] != "")
 	}
 	for i, s := range out {
 		if s.Status != CbApplied {

@@ -651,9 +651,9 @@ export interface ViciState {
     "ntpFiles": { [_ in string]?: string } | null;
 
     /**
-     * public.xml source addresses with service ntp
+     * site -> PBX address of F-04's tagged public.xml rule
      */
-    "ntpRules": string[] | null;
+    "ntpRules": { [_ in string]?: string } | null;
     "firewalldUp": boolean;
 
     /**
