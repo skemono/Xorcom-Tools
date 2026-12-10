@@ -433,22 +433,45 @@ func (s *ViciLinkService) planRemove(ctx context.Context, p pbx.Profile, sec pbx
 	if err != nil {
 		return pbx.LinkPlan{}, false, err
 	}
-	site, ok := pbx.LinkedSite(vs, proposeVoiceIP(p.VoiceIP, ps.RouteSrc, ps.Addrs))
-	if !ok {
-		site, ok = pbx.TracedSite(vs, ps)
-	}
-	if !ok {
-		left := strings.TrimSpace(ps.NTPFile) != ""
-		for _, w := range ps.Firewall {
-			left = left || w.Description == pbx.ViciCarrierDesc
-		}
-		if left {
-			return pbx.LinkPlan{}, false, errors.New("quedan restos de F-04 en la PBX sin un sitio que los identifique: quítelos a mano")
-		}
-		return pbx.LinkPlan{}, true, nil
+	site, empty, err := removeSite(vs, ps, p.VoiceIP)
+	if err != nil || empty {
+		return pbx.LinkPlan{}, empty, err
 	}
 	plan, err = pbx.PlanUnlink(vs, ps, site)
 	return plan, false, err
+}
+
+// removeSite picks the site Quitar works on: the carrier that serves this PBX, else the PBX's own objects.
+// empty means neither box holds any trace of this PBX. A carrier of F-04 counts as this PBX's when its host
+// is one of the PBX's addresses or its saved voice IP; another PBX's site on the same Vici is no trace.
+func removeSite(vs pbx.ViciState, ps pbx.LinkPBXState, savedVoiceIP string) (site string, empty bool, err error) {
+	if s, ok := pbx.LinkedSite(vs, proposeVoiceIP(savedVoiceIP, ps.RouteSrc, ps.Addrs)); ok {
+		return s, false, nil
+	}
+	if s, ok := pbx.TracedSite(vs, ps); ok {
+		return s, false, nil
+	}
+	mine := map[string]bool{savedVoiceIP: savedVoiceIP != ""}
+	for _, a := range ps.Addrs {
+		mine[a] = true
+	}
+	for _, c := range vs.Carriers {
+		if c.Description != pbx.ViciCarrierDesc || !mine[c.Host] {
+			continue
+		}
+		if s := strings.TrimPrefix(c.Name, "XCOM"); s != c.Name && len(s) == 2 {
+			return s, false, nil
+		}
+		return "", false, errors.New("quedan restos de F-04 en el ViciDial sin un sitio que los identifique: quítelos a mano")
+	}
+	left := strings.TrimSpace(ps.NTPFile) != ""
+	for _, w := range ps.Firewall {
+		left = left || w.Description == pbx.ViciCarrierDesc
+	}
+	if left {
+		return "", false, errors.New("quedan restos de F-04 en la PBX sin un sitio que los identifique: quítelos a mano")
+	}
+	return "", true, nil
 }
 
 // keep stores the preview Apply will run and counts its lines.

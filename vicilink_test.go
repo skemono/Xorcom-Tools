@@ -217,3 +217,29 @@ func TestLinkRunningGate(t *testing.T) {
 		t.Errorf("after release: %v", err)
 	}
 }
+
+func TestPreviewRemoveKeepsLinkWhileCarrierRemains(t *testing.T) {
+	vs, _ := installedFixture("") // carrier XCOM42 with host 10.0.0.2
+	vs.Carriers[0].Host = "10.0.0.3"
+	ps := pbx.LinkPBXState{Addrs: []string{"10.0.0.2", "10.0.0.3"}, RouteSrc: "10.0.0.2"}
+	// the proposed IP (10.0.0.2) misses the carrier's host, but it is this PBX's second address
+	site, empty, err := removeSite(vs, ps, "")
+	if err != nil || empty || site != "42" {
+		t.Errorf("own carrier on a second address: %q %v %v", site, empty, err)
+	}
+	// a carrier whose host is the profile's saved voice IP, and an unparsable carrier name: refuse, never clear
+	ps2 := pbx.LinkPBXState{RouteSrc: "10.0.0.2"}
+	if site, empty, err = removeSite(vs, ps2, "10.0.0.3"); err != nil || empty || site != "42" {
+		t.Errorf("saved voice IP: %q %v %v", site, empty, err)
+	}
+	vs.Carriers[0].Name = "odd"
+	if _, empty, err = removeSite(vs, ps, ""); err == nil || empty {
+		t.Errorf("carrier without a readable site must refuse: %v %v", empty, err)
+	}
+	// another PBX's carrier on the same Vici does not block: the link is cleared
+	vs, _ = installedFixture("")
+	vs.Carriers[0].Host = "10.0.0.9"
+	if _, empty, err = removeSite(vs, ps, ""); err != nil || !empty {
+		t.Errorf("another PBX's carrier: %v %v", empty, err)
+	}
+}
