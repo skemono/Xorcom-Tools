@@ -281,6 +281,8 @@
 
   async function stopDialer() {
     if (stopping) return
+    seq++ // an Arrancar read still in flight must not re-arm "marcar N" after Detener
+    reading = ''
     confirmStart = false
     clearTimeout(startTimer)
     stopping = true

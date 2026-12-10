@@ -578,7 +578,7 @@ func planSteps(vs ViciState, ps LinkPBXState, c LinkConfig) LinkPlan {
 	} else {
 		for _, a := range vs.Agents {
 			if a.Campaign == camp || (len(a.UserStart) == 5 && strings.HasPrefix(a.UserStart, "9"+S)) {
-				block = fmt.Sprintf("ya existe un remote agent (%s) en la campaña %s y no es de F-04", a.UserStart, camp)
+				block = fmt.Sprintf("ya existe un remote agent (%s) en la campaña %s y no es de F-04", a.UserStart, a.Campaign)
 			}
 		}
 	}

@@ -1196,6 +1196,16 @@ func TestPlanLinkRefusesForeignVoiceIPs(t *testing.T) {
 	}
 }
 
+// An unowned agent of the site's user range is named with its own campaign.
+func TestPlanLinkAgentCollisionNamesItsCampaign(t *testing.T) {
+	vs := viciEmpty()
+	vs.Agents = []ViciRemoteAgent{{ID: 7, UserStart: "94205", Campaign: "VENTAS", Lines: 1, Status: "INACTIVE"}}
+	s := stepOf(mustPlan(t, vs, pbxEmpty(), cfg42()), LkAgent)
+	if s.Status != CbBlocked || s.Error != "ya existe un remote agent (94205) en la campaña VENTAS y no es de F-04" {
+		t.Errorf("agent: %+v", s)
+	}
+}
+
 func TestPlanUnlinkWarnsXorcomClock(t *testing.T) {
 	vs, ps := installed42()
 	const warn = "la Xorcom se queda sin fuente de hora (no tiene internet)"

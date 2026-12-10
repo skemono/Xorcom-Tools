@@ -1,6 +1,7 @@
-// Contract facts (.superpowers/sdd/.../vici-api-contract.md): every function but version needs source (>=2 chars) and auth;
-// version runs before auth; flags are uppercase Y/N only; one reply may print NOTICE lines before SUCCESS or ERROR.
 package pbx
+
+// Contract facts (the recorded ViciDial API contract): every function but version needs source (>=2 chars) and auth;
+// version runs before auth; flags are uppercase Y/N only; one reply may print NOTICE lines before SUCCESS or ERROR.
 
 import (
 	"context"

@@ -226,7 +226,7 @@ Acts on the active PBX's campaign and list, found through F-04's carrier. Withou
   `// ponytail:` ceiling: about 10 leads/s, so 10,000 leads take roughly 17 min. The upgrade path is Vici's own list loader (`admin_listloader_fourth_gen.php`) posted as a file.
 - Every write in F-05 takes a folio and shows per-item results on the pink copy when something fails.
 
-## 10. Lab step 1, before code (on the lab pair only: Vici .166 and Xorcom .192)
+## 10. Lab step 1, before code (on the lab pair only: the lab ViciDial and Xorcom)
 
 Record, with Chrome capturing the requests, the same way F-03 did:
 
