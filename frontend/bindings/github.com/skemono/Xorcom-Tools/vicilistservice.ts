@@ -49,11 +49,11 @@ export function PreviewReset(statuses: string[] | null): $CancellablePromise<$mo
     return $Call.ByID(874988943, statuses);
 }
 
-export function Start(): $CancellablePromise<string> {
+export function Start(): $CancellablePromise<$models.DialAction> {
     return $Call.ByID(1324875864);
 }
 
-export function Stop(): $CancellablePromise<string> {
+export function Stop(): $CancellablePromise<$models.DialAction> {
     return $Call.ByID(469210876);
 }
 

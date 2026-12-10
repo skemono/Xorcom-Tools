@@ -127,7 +127,7 @@ func TestListStartNeedsHopper(t *testing.T) {
 	defer srv.Close()
 	api := pbx.NewViciAPI(srv.URL, "api", "s3cret")
 	hopper = "ERROR: hopper_list THERE ARE NO LEADS IN THE HOPPER FOR THIS CAMPAIGN: api|XCOM42"
-	if _, err := startDialer(context.Background(), api, "XCOM42", "94201"); err == nil || !strings.Contains(err.Error(), "No hay números en el hopper") {
+	if _, err := startDialer(context.Background(), api, "XCOM42", "94201", func() (int, error) { return 7, nil }); err == nil || !strings.Contains(err.Error(), "No hay números en el hopper") {
 		t.Fatalf("empty hopper: %v", err)
 	}
 	for _, c := range calls {
@@ -136,8 +136,12 @@ func TestListStartNeedsHopper(t *testing.T) {
 		}
 	}
 	hopper = "order\tlead_id\tphone_number\tstatus\tpriority\n1\t7\t55551234\tNEW\t0"
-	if _, err := startDialer(context.Background(), api, "XCOM42", "94201"); err != nil {
+	got, err := startDialer(context.Background(), api, "XCOM42", "94201", func() (int, error) { return 7, nil })
+	if err != nil {
 		t.Fatal(err)
+	}
+	if got.Folio != 7 || !strings.Contains(got.Message, "1 números") {
+		t.Errorf("%+v", got)
 	}
 	last := calls[len(calls)-1]
 	if last.Get("function") != "update_remote_agent" || last.Get("agent_user") != "94201" || last.Get("status") != "ACTIVE" {

@@ -23,6 +23,7 @@
   let applying = $state(false)
   let done = $state<number | null>(null)
   let reading = $state<'' | 'summary' | 'file' | 'preview' | 'hopper' | 'start'>('')
+  let stopping = $state(false)
   let confirmStart = $state(false)
   let startTimer: ReturnType<typeof setTimeout> | undefined
   const idle = $derived(!app.busy && !reading)
@@ -54,6 +55,16 @@
     result = null
     note = ''
     done = null
+    hopper = null
+    confirmStart = false
+    clearTimeout(startTimer)
+  }
+
+  // Every new summary: drop selected statuses that vanished, the old hopper and any armed Arrancar (N may have changed).
+  function setSummary(s: ListSummary) {
+    sum = s
+    statuses = statuses.filter((x) => s.statuses?.some((c) => c.status === x))
+    hopper = null
     confirmStart = false
     clearTimeout(startTimer)
   }
@@ -71,8 +82,7 @@
     try {
       const s = await talk(ViciListService.Summary())
       if (mine !== seq) return
-      sum = s
-      statuses = statuses.filter((x) => s.statuses?.some((c) => c.status === x))
+      setSummary(s)
       if (manual) notify('ok', 'Resumen leído del ViciDial.')
     } catch (e) {
       if (mine !== seq) return
@@ -173,6 +183,8 @@
 
   async function apply() {
     if (!canApply) return
+    confirmStart = false
+    clearTimeout(startTimer)
     const kind = loadPv ? 'load' : 'reset'
     app.busy = true
     applying = true
@@ -182,7 +194,8 @@
     try {
       const r = await talk(kind === 'load' ? ViciListService.ApplyLoad() : ViciListService.ApplyReset())
       result = { kind, r }
-      if (r.failed?.length) notify('fail', `Folio ${r.folio}: ${count(r.failed.length, 'fila falló', 'filas fallaron')}. Revise el detalle.`)
+      if (kind === 'reset' && r.failed?.length) notify('fail', `Folio ${r.folio}: el reseteo falló: ${r.failed[0].error}`)
+      else if (r.failed?.length) notify('fail', `Folio ${r.folio}: ${count(r.failed.length, 'fila falló', 'filas fallaron')}. Revise el detalle.`)
       else notify('ok', `Folio ${r.folio}: ${kind === 'load' ? `${count(r.done, 'lead cargado', 'leads cargados')}` : `${count(r.done, 'lead reseteado', 'leads reseteados')}`}.`)
     } catch (e) {
       loadPv = null // the Go side claims the preview once: a refused attempt needs a fresh one
@@ -202,11 +215,13 @@
     const mine = seq
     try {
       const s = await talk(ViciListService.Summary())
-      if (mine === seq) sum = s
+      if (mine === seq) setSummary(s)
     } catch { /* the result stays; Actualizar re-reads */ }
   }
 
   async function loadHopper() {
+    confirmStart = false
+    clearTimeout(startTimer)
     const mine = ++seq
     reading = 'hopper'
     try {
@@ -232,6 +247,7 @@
         const s = await talk(ViciListService.Summary())
         if (mine !== seq) return
         sum = s
+        hopper = null
         if (s.hopper === 0) {
           note = 'No hay números en el hopper: cargue o resetee leads'
           return
@@ -252,7 +268,8 @@
     clearTimeout(startTimer)
     app.busy = true
     try {
-      notify('ok', await talk(ViciListService.Start()))
+      const a = await talk(ViciListService.Start())
+      notify('ok', `Folio ${a.folio}: ${a.message}`)
     } catch (err) {
       note = errText(err)
       notify('fail', `No se pudo arrancar: ${errText(err)}`)
@@ -263,15 +280,19 @@
   }
 
   async function stopDialer() {
-    app.busy = true
+    if (stopping) return
+    confirmStart = false
+    clearTimeout(startTimer)
+    stopping = true
     note = ''
     try {
-      notify('ok', await talk(ViciListService.Stop()))
+      const a = await talk(ViciListService.Stop())
+      notify('ok', `Folio ${a.folio}: ${a.message}`)
     } catch (err) {
       note = errText(err)
       notify('fail', `No se pudo detener: ${errText(err)}`)
     } finally {
-      app.busy = false
+      stopping = false
     }
     await refreshSummary()
   }
@@ -295,6 +316,11 @@
 
   {#if sumError}
     <p class="notice"><Icon name="alert" /><span>{sumError}</span></p>
+    {#if !sumError.includes('(F-04)')}
+      <button class="btn retry" onclick={() => loadSummary(true)} disabled={!idle || !app.active}>
+        {#if reading === 'summary'}<span class="spin"></span>Leyendo…{:else}<Icon name="refresh" size={18} />Actualizar{/if}
+      </button>
+    {/if}
   {/if}
 
   {#if sum}
@@ -395,10 +421,14 @@
       <section class="step">
         <h2 class="step-head">Resultado · folio {result.r.folio}
           <span class="stamp" class:bad={failed.length > 0} style:--r="-2deg">{failed.length ? 'Con fallas' : 'Aplicado'}</span></h2>
+        {#if result.kind === 'reset' && failed.length}
+          <p class="why">El reseteo falló: {failed[0].error}</p>
+        {:else}
         <p class="sum">{count(result.r.done, result.kind === 'load' ? 'cargado' : 'reseteado', result.kind === 'load' ? 'cargados' : 'reseteados')}
           {#if result.kind === 'load'} · {count(result.r.already, 'ya estaba en la lista', 'ya estaban en la lista')}{/if}
           · <span class:bad={failed.length > 0}>{count(failed.length, 'fallido', 'fallidos')}</span></p>
-        {#if failed.length}
+        {/if}
+        {#if failed.length && result.kind === 'load'}
           <p class="why">Algunas filas no se aplicaron: revise el detalle y vuelva a generar la vista previa.</p>
           <table class="lines">
             <thead><tr><th>Línea</th><th>Teléfono</th><th>Error</th></tr></thead>
@@ -419,7 +449,7 @@
         <button class="btn" class:confirm={confirmStart} onclick={startDialer} disabled={!idle}>
           {#if reading === 'start'}<span class="spin"></span>Leyendo el hopper…{:else if confirmStart}Confirmar: marcar {count(sum.hopper, 'número', 'números')}{:else}Arrancar{/if}
         </button>
-        <button class="btn danger" onclick={stopDialer} disabled={!idle}>Detener</button>
+        <button class="btn danger" onclick={stopDialer} disabled={stopping || !app.active}>{#if stopping}<span class="spin"></span>Deteniendo…{:else}Detener{/if}</button>
         <button class="btn" onclick={loadHopper} disabled={!idle}>
           {#if reading === 'hopper'}<span class="spin"></span>Leyendo…{:else}Ver hopper{/if}
         </button>
@@ -431,7 +461,7 @@
         {:else}
           <table class="lines">
             <thead><tr><th>Orden</th><th>Lead</th><th>Prioridad</th><th>Teléfono</th><th>Estado</th></tr></thead>
-            <tbody>{#each hopper as h (h.leadId)}<tr><td>{h.order}</td><td>{h.leadId}</td><td>{h.priority}</td><td>{h.phone}</td><td>{h.status}</td></tr>{/each}</tbody>
+            <tbody>{#each hopper as h (h.order)}<tr><td>{h.order}</td><td>{h.leadId}</td><td>{h.priority}</td><td>{h.phone}</td><td>{h.status}</td></tr>{/each}</tbody>
           </table>
         {/if}
       {/if}
@@ -454,6 +484,7 @@
   .page > .step, .page > .notice { margin-bottom: 14px; }
   .row { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
   .row .control { flex: 1; }
+  .retry { margin-bottom: 14px; }
   .cols { margin-top: 10px; }
   .cols .field { flex: 1; min-width: 200px; }
   .facts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 22px; }

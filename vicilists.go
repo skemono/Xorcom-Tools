@@ -420,40 +420,54 @@ func (s *ViciListService) Hopper() ([]pbx.HopperRow, error) {
 	return rows, nil
 }
 
-func (s *ViciListService) Start() (string, error) {
+// DialAction is the outcome of Arrancar or Detener, with the work-order number of the write.
+type DialAction struct {
+	Folio   int    `json:"folio"`
+	Message string `json:"message"`
+}
+
+func (s *ViciListService) Start() (DialAction, error) {
 	t, err := s.target(context.Background())
 	if err != nil {
-		return "", err
+		return DialAction{}, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), listReadTimeout)
 	defer cancel()
-	return startDialer(ctx, t.api(), t.campaign(), t.agent())
+	return startDialer(ctx, t.api(), t.campaign(), t.agent(), s.profiles.NextFolio)
 }
 
 // startDialer turns the remote agent on, but only when the hopper has numbers to dial.
-func startDialer(ctx context.Context, api *pbx.ViciAPI, campaign, agent string) (string, error) {
+func startDialer(ctx context.Context, api *pbx.ViciAPI, campaign, agent string, nextFolio func() (int, error)) (DialAction, error) {
 	rows, err := api.Hopper(ctx, campaign)
 	if err != nil {
-		return "", errors.New(pbx.Describe(err))
+		return DialAction{}, errors.New(pbx.Describe(err))
 	}
 	if len(rows) == 0 {
-		return "", errors.New("No hay números en el hopper: cargue o resetee leads")
+		return DialAction{}, errors.New("No hay números en el hopper: cargue o resetee leads")
+	}
+	folio, err := nextFolio() // after the hopper check, so a refused start does not burn a folio
+	if err != nil {
+		return DialAction{}, err
 	}
 	if err := api.SetRemoteAgent(ctx, agent, true); err != nil {
-		return "", errors.New(pbx.Describe(err))
+		return DialAction{}, errors.New(pbx.Describe(err))
 	}
-	return fmt.Sprintf("Marcación iniciada: agente remoto %s activo con %d números en el hopper", agent, len(rows)), nil
+	return DialAction{folio, fmt.Sprintf("Marcación iniciada: agente remoto %s activo con %d números en el hopper", agent, len(rows))}, nil
 }
 
-func (s *ViciListService) Stop() (string, error) {
+func (s *ViciListService) Stop() (DialAction, error) {
 	t, err := s.target(context.Background())
 	if err != nil {
-		return "", err
+		return DialAction{}, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), listReadTimeout)
 	defer cancel()
-	if err := t.api().SetRemoteAgent(ctx, t.agent(), false); err != nil {
-		return "", errors.New(pbx.Describe(err))
+	folio, err := s.profiles.NextFolio()
+	if err != nil {
+		return DialAction{}, err
 	}
-	return fmt.Sprintf("Marcación detenida: agente remoto %s inactivo", t.agent()), nil
+	if err := t.api().SetRemoteAgent(ctx, t.agent(), false); err != nil {
+		return DialAction{}, errors.New(pbx.Describe(err))
+	}
+	return DialAction{folio, fmt.Sprintf("Marcación detenida: agente remoto %s inactivo", t.agent())}, nil
 }

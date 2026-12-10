@@ -21,6 +21,7 @@ export type {
     CallbackPreview,
     CallbackResult,
     CallbackView,
+    DialAction,
     ItemFail,
     ItemsResult,
     LinkPreview,

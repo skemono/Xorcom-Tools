@@ -58,6 +58,14 @@ export interface CallbackView {
     "ivr": pbx$0.CallbackIVR | null;
 }
 
+/**
+ * DialAction is the outcome of Arrancar or Detener, with the work-order number of the write.
+ */
+export interface DialAction {
+    "folio": number;
+    "message": string;
+}
+
 export interface ItemFail {
     "line": number;
     "leadId": number;
