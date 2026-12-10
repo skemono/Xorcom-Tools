@@ -509,44 +509,85 @@ func formFields(doc, formID string) ([][2]string, error) {
 }
 
 // formFieldsWhere is formFields for the first form whose id and fields satisfy want (pages without form ids,
-// like the ViciDial admin, are told apart by their hidden fields).
+// like the ViciDial admin, are told apart by their hidden fields). Like the browser's form pointer, a control
+// belongs to the form opened before it until that form's </form>, wherever the tree parser would close the
+// <form> element: the ViciDial opens forms in one table cell and closes them in another.
 func formFieldsWhere(doc string, want func(id string, fields [][2]string) bool) ([][2]string, error) {
-	root, err := html.Parse(strings.NewReader(doc))
-	if err != nil {
-		return nil, err
+	type form struct {
+		id     string
+		fields [][2]string
 	}
-	var found [][2]string
-	var ok bool
-	var find func(*html.Node)
-	find = func(n *html.Node) {
-		if ok {
-			return
-		}
-		if n.Type == html.ElementNode && n.Data == "form" {
-			if f := fieldsOf(n); want(attr(n, "id"), f) {
-				found, ok = f, true
-				return
+	var forms []*form
+	var cur *form             // the form pointer: nil outside a form; a <form> inside one is ignored, as browsers do
+	var sel, opt *html.Node   // the open <select> (built as a node for selectedValues) and its open <option>
+	var selFor, areaFor *form // the forms the open select / textarea post into (nil: not posted)
+	var areaName string
+	var area *strings.Builder
+	usable := func(n *html.Node) bool { return cur != nil && attr(n, "name") != "" && !hasAttr(n, "disabled") }
+	closeSelect := func() {
+		if sel != nil && selFor != nil {
+			for _, v := range selectedValues(sel) {
+				selFor.fields = append(selFor.fields, [2]string{attr(sel, "name"), v})
 			}
 		}
-		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			find(c)
-		}
+		sel, opt, selFor = nil, nil, nil
 	}
-	find(root)
-	if !ok {
-		return nil, errors.New("no se encontró el formulario en la página")
-	}
-	return found, nil
-}
-
-func fieldsOf(form *html.Node) [][2]string {
-	var out [][2]string
-	var walk func(*html.Node)
-	walk = func(n *html.Node) {
-		if n.Type == html.ElementNode && attr(n, "name") != "" && !hasAttr(n, "disabled") {
-			name := attr(n, "name")
-			switch n.Data {
+	z := html.NewTokenizer(strings.NewReader(doc))
+	for tt := z.Next(); tt != html.ErrorToken; tt = z.Next() {
+		t := z.Token()
+		n := &html.Node{Type: html.ElementNode, Data: t.Data, Attr: t.Attr}
+		switch tt {
+		case html.TextToken:
+			switch {
+			case area != nil:
+				area.WriteString(t.Data)
+			case opt != nil:
+				opt.AppendChild(&html.Node{Type: html.TextNode, Data: t.Data})
+			}
+		case html.EndTagToken:
+			switch t.Data {
+			case "form":
+				closeSelect()
+				cur = nil
+			case "select":
+				closeSelect()
+			case "option":
+				opt = nil
+			case "textarea":
+				if area != nil && areaFor != nil {
+					// the tree parser drops one newline right after <textarea>; so does the browser's value
+					areaFor.fields = append(areaFor.fields, [2]string{areaName, strings.TrimPrefix(area.String(), "\n")})
+				}
+				area, areaFor = nil, nil
+			}
+		case html.StartTagToken, html.SelfClosingTagToken:
+			switch t.Data {
+			case "form":
+				if cur == nil {
+					cur = &form{id: attr(n, "id")}
+					forms = append(forms, cur)
+				}
+			case "select":
+				closeSelect()
+				sel = n
+				if usable(n) {
+					selFor = cur
+				}
+			case "option":
+				if sel != nil {
+					opt = n
+					sel.AppendChild(n)
+				}
+			case "textarea":
+				area, areaFor, areaName = &strings.Builder{}, nil, attr(n, "name")
+				if usable(n) {
+					areaFor = cur
+				}
 			case "input":
+				if !usable(n) {
+					break
+				}
+				name := attr(n, "name")
 				switch strings.ToLower(attr(n, "type")) {
 				case "submit", "button", "file", "image", "reset":
 				case "checkbox", "radio":
@@ -555,27 +596,21 @@ func fieldsOf(form *html.Node) [][2]string {
 						if !hasAttr(n, "value") {
 							v = "on"
 						}
-						out = append(out, [2]string{name, v})
+						cur.fields = append(cur.fields, [2]string{name, v})
 					}
 				default:
-					out = append(out, [2]string{name, attr(n, "value")})
+					cur.fields = append(cur.fields, [2]string{name, attr(n, "value")})
 				}
-			case "select":
-				for _, v := range selectedValues(n) {
-					out = append(out, [2]string{name, v})
-				}
-				return
-			case "textarea":
-				out = append(out, [2]string{name, nodeText(n)})
-				return
 			}
 		}
-		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			walk(c)
+	}
+	closeSelect()
+	for _, f := range forms {
+		if want(f.id, f.fields) {
+			return f.fields, nil
 		}
 	}
-	walk(form)
-	return out
+	return nil, errors.New("no se encontró el formulario en la página")
 }
 
 func attr(n *html.Node, key string) string {
