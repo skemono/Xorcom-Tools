@@ -183,8 +183,17 @@ func TestDefaultLinkConfig(t *testing.T) {
 	if c.RingGroup != "8102" || c.Dest != "queue" || !c.Firewall || !c.NTP || c.Site != "10" {
 		t.Errorf("defaults: %+v", c)
 	}
+	if c.NoAnswer {
+		t.Error("a queue answers on entry: NoAnswer must start off")
+	}
+	if err := func() error {
+		c.ViciID, c.PBXVoiceIP, c.ViciVoiceIP, c.Queue, c.CosID = "v", "10.0.0.1", "10.0.0.2", "100", 1
+		return c.Validate()
+	}(); err != nil {
+		t.Errorf("the default queue form must validate: %v", err)
+	}
 	c = defaultLinkConfig(pbx.ViciState{}, pbx.LinkPBXState{}, false)
-	if c.RingGroup != "8100" || c.Dest != "ringgroup" || c.Firewall || c.NTP {
+	if c.RingGroup != "8100" || c.Dest != "ringgroup" || c.Firewall || c.NTP || !c.NoAnswer {
 		t.Errorf("plain defaults: %+v", c)
 	}
 }

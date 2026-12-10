@@ -70,7 +70,7 @@ export interface LinkView {
     "linked": boolean;
 
     /**
-     * the two boxes share no address: they are different servers
+     * linked, but the carrier was edited by hand
      */
     "distinct": boolean;
     "site": string;
@@ -84,6 +84,16 @@ export interface LinkView {
      * why no code is free
      */
     "noSite": string;
+
+    /**
+     * QueueAnswers: a queue destination answers on entry, so "Si nadie contesta" cannot be used with it.
+     */
+    "queueAnswers": boolean;
+
+    /**
+     * SavedVici is the Vici id saved in the PBX profile (Quitar is reachable through it even without a carrier).
+     */
+    "savedVici": string;
 }
 
 export interface PinApplyResult {

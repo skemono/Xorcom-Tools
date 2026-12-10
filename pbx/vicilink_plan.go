@@ -43,15 +43,26 @@ const (
 )
 
 // LinkStep is one line of the plan. Box is "vici" or "pbx".
-type LinkStep struct{ Kind, Box, Action, Label, Before, After, Status, Error string }
+type LinkStep struct {
+	Kind   string `json:"kind"`
+	Box    string `json:"box"`
+	Action string `json:"action"`
+	Label  string `json:"label"`
+	Before string `json:"before"`
+	After  string `json:"after"`
+	Status string `json:"status"`
+	Error  string `json:"error"`
+}
 
 type LinkPlan struct {
-	Remove             bool
-	Config             LinkConfig
-	Steps              []LinkStep
-	Dialplan, Account  string // carrier texts the carrier step writes ("" on Quitar)
-	AddUsers, DelUsers []string
-	Warnings           []string
+	Remove   bool       `json:"remove"`
+	Config   LinkConfig `json:"config"`
+	Steps    []LinkStep `json:"steps"`
+	Dialplan string     `json:"dialplan"` // carrier texts the carrier step writes ("" on Quitar)
+	Account  string     `json:"account"`
+	AddUsers []string   `json:"addUsers"`
+	DelUsers []string   `json:"delUsers"`
+	Warnings []string   `json:"warnings"`
 }
 
 var (

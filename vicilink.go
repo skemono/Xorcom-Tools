@@ -30,7 +30,7 @@ type LinkView struct {
 	Vicis      []pbx.ViciProfile `json:"vicis"`
 	ViciID     string            `json:"viciID"`
 	Linked     bool              `json:"linked"`
-	Distinct   bool              `json:"distinct"` // the two boxes share no address: they are different servers
+	Distinct   bool              `json:"distinct"` // linked, but the carrier was edited by hand
 	Site       string            `json:"site"`
 	Config     pbx.LinkConfig    `json:"config"`
 	DestAuto   string            `json:"destAuto"`
@@ -38,6 +38,10 @@ type LinkView struct {
 	PBX        pbx.LinkPBXState  `json:"pbx"`
 	Vici       pbx.ViciState     `json:"vici"`
 	NoSite     string            `json:"noSite"` // why no code is free
+	// QueueAnswers: a queue destination answers on entry, so "Si nadie contesta" cannot be used with it.
+	QueueAnswers bool `json:"queueAnswers"`
+	// SavedVici is the Vici id saved in the PBX profile (Quitar is reachable through it even without a carrier).
+	SavedVici string `json:"savedVici"`
 }
 
 type LinkPreview struct {
@@ -266,6 +270,7 @@ func defaultLinkConfig(vs pbx.ViciState, ps pbx.LinkPBXState, ntp bool) pbx.Link
 	c := pbx.DefaultLinkConfig()
 	if ps.HasCC {
 		c.Dest = "queue"
+		c.NoAnswer = !pbx.QueueAnswersOnEntry // a queue answers on entry: the lead could never be marked unanswered
 	}
 	for n := 8100; n <= 8199; n++ {
 		if !ps.Taken[strconv.Itoa(n)] {
@@ -300,7 +305,7 @@ func (s *ViciLinkService) State(viciID string) (LinkView, error) {
 		return LinkView{}, err
 	}
 	p.Vici = s.linkedVici(p)
-	view := LinkView{Vicis: s.vicis(), ViciID: viciID}
+	view := LinkView{Vicis: s.vicis(), ViciID: viciID, SavedVici: p.Vici, QueueAnswers: pbx.QueueAnswersOnEntry}
 	if view.ViciID == "" {
 		view.ViciID = p.Vici
 	}

@@ -14,6 +14,9 @@ import (
 // until the lab proves otherwise.
 const queueAnswersOnEntry = true
 
+// QueueAnswersOnEntry tells the sheet that a queue destination cannot be combined with "Si nadie contesta".
+const QueueAnswersOnEntry = queueAnswersOnEntry
+
 // LinkConfig holds the F-04 settings: the link between a CompletePBX and a ViciDial server.
 type LinkConfig struct {
 	ViciID       string   `json:"viciId"`

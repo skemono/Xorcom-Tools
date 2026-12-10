@@ -21,62 +21,83 @@ type ViciAsk struct {
 }
 
 type ViciCarrier struct {
-	ID, Name, Description, Host, Account, Dialplan string
-	Active                                         bool
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Host        string `json:"host"`
+	Account     string `json:"account"`
+	Dialplan    string `json:"dialplan"`
+	Active      bool   `json:"active"`
 } // Account only for F-04 carriers
 
 type ViciCampaign struct {
-	ID, Name, DialPrefix, CallTime, Recording, DialStatuses, DialMethod string
-	DialTimeout                                                         int
-	Active, OmitPhoneCode                                               bool
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	DialPrefix    string `json:"dialPrefix"`
+	CallTime      string `json:"callTime"`
+	Recording     string `json:"recording"`
+	DialStatuses  string `json:"dialStatuses"`
+	DialMethod    string `json:"dialMethod"`
+	DialTimeout   int    `json:"dialTimeout"`
+	Active        bool   `json:"active"`
+	OmitPhoneCode bool   `json:"omitPhoneCode"`
 }
 
 type ViciList struct {
-	ID, Name, Campaign string
-	Active             bool
-	Leads              int
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Campaign string `json:"campaign"`
+	Active   bool   `json:"active"`
+	Leads    int    `json:"leads"`
 }
 
 type ViciRemoteAgent struct {
-	ID                                     int
-	UserStart, ConfExten, Status, Campaign string
-	Lines                                  int
+	ID        int    `json:"id"`
+	UserStart string `json:"userStart"`
+	ConfExten string `json:"confExten"`
+	Status    string `json:"status"`
+	Campaign  string `json:"campaign"`
+	Lines     int    `json:"lines"`
 }
 
 type ViciCampStatus struct {
-	Campaign, Status, Name string
-	Selectable             bool
+	Campaign   string `json:"campaign"`
+	Status     string `json:"status"`
+	Name       string `json:"name"`
+	Selectable bool   `json:"selectable"`
 }
 
 type ViciRecycle struct {
-	ID               int
-	Campaign, Status string
-	Delay, Max       int
-	Active           bool
+	ID       int    `json:"id"`
+	Campaign string `json:"campaign"`
+	Status   string `json:"status"`
+	Delay    int    `json:"delay"`
+	Max      int    `json:"max"`
+	Active   bool   `json:"active"`
 }
 
 // ViciState is everything F-04 needs to know about the ViciDial server, read in one SSH session.
 type ViciState struct {
-	ServerIP     string
-	Addrs        []string
-	RouteSrc     string
-	Carriers     []ViciCarrier
-	Campaigns    []ViciCampaign
-	Lists        []ViciList
-	Users        []string
-	UserNames    map[string]string // user -> full name
-	Agents       []ViciRemoteAgent
-	CampStatuses []ViciCampStatus
-	Recycles     []ViciRecycle
-	CallTimes    []string
-	Sounds       []string
-	LiveCalls    map[string]int
-	NTPFiles     map[string]string // "f04-42.conf" -> content
-	NTPRules     []string          // public.xml source addresses with service ntp
-	FirewalldUp  bool
-	Probes       map[string][]string // number -> matching patterns in default
-	Peer         string              // `sip show peer xorcom<Site>`: Status ("OK (2 ms)", "UNREACHABLE", "")
-	PeerAddr     string              // the Addr->IP host, without the port
+	ServerIP     string              `json:"serverIP"`
+	Addrs        []string            `json:"addrs"`
+	RouteSrc     string              `json:"routeSrc"`
+	Carriers     []ViciCarrier       `json:"carriers"`
+	Campaigns    []ViciCampaign      `json:"campaigns"`
+	Lists        []ViciList          `json:"lists"`
+	Users        []string            `json:"users"`
+	UserNames    map[string]string   `json:"userNames"` // user -> full name
+	Agents       []ViciRemoteAgent   `json:"agents"`
+	CampStatuses []ViciCampStatus    `json:"campStatuses"`
+	Recycles     []ViciRecycle       `json:"recycles"`
+	CallTimes    []string            `json:"callTimes"`
+	Sounds       []string            `json:"sounds"`
+	LiveCalls    map[string]int      `json:"liveCalls"`
+	NTPFiles     map[string]string   `json:"ntpFiles"` // "f04-42.conf" -> content
+	NTPRules     []string            `json:"ntpRules"` // public.xml source addresses with service ntp
+	FirewalldUp  bool                `json:"firewalldUp"`
+	Probes       map[string][]string `json:"probes"`   // number -> matching patterns in default
+	Peer         string              `json:"peer"`     // `sip show peer xorcom<Site>`: Status ("OK (2 ms)", "UNREACHABLE", "")
+	PeerAddr     string              `json:"peerAddr"` // the Addr->IP host, without the port
 }
 
 var reSiteCode = regexp.MustCompile(`^[0-9]{2}$`)

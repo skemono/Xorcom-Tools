@@ -11,57 +11,72 @@ import (
 type LinkAsk struct{ Site, ViciVoiceIP, RingGroup string }
 
 type XTrunk struct {
-	ID, CosID                    int
-	Description, Tech, Host, Peer string
+	ID          int    `json:"id"`
+	CosID       int    `json:"cosID"`
+	Description string `json:"description"`
+	Tech        string `json:"tech"`
+	Host        string `json:"host"`
+	Peer        string `json:"peer"`
 } // Host = outgoing_host, else incoming_host; Peer = outgoing_username, the SIP peer name
 
 type XRingGroup struct {
-	ID, MusicGroupID, RingbackID, DestinationID, RingTime int
-	Extension, Description, Strategy                      string
-	Members                                               []string
+	ID            int      `json:"id"`
+	MusicGroupID  int      `json:"musicGroupID"`
+	RingbackID    int      `json:"ringbackID"`
+	DestinationID int      `json:"destinationID"`
+	RingTime      int      `json:"ringTime"`
+	Extension     string   `json:"extension"`
+	Description   string   `json:"description"`
+	Strategy      string   `json:"strategy"`
+	Members       []string `json:"members"`
 }
 
 type XQueue struct {
-	ID, Members            int
-	Extension, Description string
+	ID          int    `json:"id"`
+	Members     int    `json:"members"`
+	Extension   string `json:"extension"`
+	Description string `json:"description"`
 }
 
 type XExtension struct {
-	ID           int
-	Number, Name string
+	ID     int    `json:"id"`
+	Number string `json:"number"`
+	Name   string `json:"name"`
 }
 
 type XClass struct {
-	ID                int
-	Name, Description string
+	ID          int    `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
 }
 
 type XWhite struct {
-	ID                int
-	Host, Description string
-	Enabled           bool
+	ID          int    `json:"id"`
+	Host        string `json:"host"`
+	Description string `json:"description"`
+	Enabled     bool   `json:"enabled"`
 }
 
 // LinkPBXState is everything F-04 needs to know about the CompletePBX, read in one SSH session.
 type LinkPBXState struct {
-	HasCC         bool
-	Addrs         []string
-	RouteSrc      string
-	Trunks        []XTrunk
-	RingGroups    []XRingGroup
-	Queues        []XQueue
-	Extensions    []XExtension
-	Classes       []XClass
-	Taken         map[string]bool // SQL-taken numbers 8100-8199
-	RingGroupFree bool            // the asked RingGroup is free in cos-all-local
-	Intrusion     []XWhite
-	Firewall      []XWhite
-	FirewallOn    bool
-	NTPReachable  int
-	NTPFile       string
-	ActiveCalls   int
-	Peer          string // `sip show peer vicidial<Site>`: Status
-	PeerAddr      string // the Addr->IP host, without the port
+	HasCC         bool            `json:"hasCC"`
+	Addrs         []string        `json:"addrs"`
+	RouteSrc      string          `json:"routeSrc"`
+	Trunks        []XTrunk        `json:"trunks"`
+	RingGroups    []XRingGroup    `json:"ringGroups"`
+	Queues        []XQueue        `json:"queues"`
+	Extensions    []XExtension    `json:"extensions"`
+	Classes       []XClass        `json:"classes"`
+	Taken         map[string]bool `json:"taken"`         // SQL-taken numbers 8100-8199
+	RingGroupFree bool            `json:"ringGroupFree"` // the asked RingGroup is free in cos-all-local
+	Intrusion     []XWhite        `json:"intrusion"`
+	Firewall      []XWhite        `json:"firewall"`
+	FirewallOn    bool            `json:"firewallOn"`
+	NTPReachable  int             `json:"ntpReachable"`
+	NTPFile       string          `json:"ntpFile"`
+	ActiveCalls   int             `json:"activeCalls"`
+	Peer          string          `json:"peer"`     // `sip show peer vicidial<Site>`: Status
+	PeerAddr      string          `json:"peerAddr"` // the Addr->IP host, without the port
 }
 
 const xorcomChronyFile = "/etc/chrony/conf.d/f04-vici.conf"
