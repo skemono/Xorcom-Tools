@@ -299,6 +299,23 @@ export interface ChannelResult {
 }
 
 /**
+ * HopperRow is one lead waiting in a campaign's hopper; Order is its 1-based position.
+ */
+export interface HopperRow {
+    "order": number;
+    "leadId": number;
+    "priority": number;
+    "phone": string;
+    "status": string;
+}
+
+export interface Lead {
+    "line": number;
+    "phone": string;
+    "name": string;
+}
+
+/**
  * LinkConfig holds the F-04 settings: the link between a CompletePBX and a ViciDial server.
  */
 export interface LinkConfig {
@@ -416,6 +433,33 @@ export interface LinkStep {
     "error": string;
 }
 
+export interface ListSummary {
+    "site": string;
+    "campaign": string;
+    "listId": string;
+    "pbxName": string;
+    "statuses": StatusCount[] | null;
+    "total": number;
+    "hopper": number;
+    "liveCalls": number;
+    "agentActive": boolean;
+}
+
+export interface LoadPlan {
+    "valid": Lead[] | null;
+
+    /**
+     * lines repeating an earlier number of the file
+     */
+    "dupInFile": number[] | null;
+
+    /**
+     * lines whose number is already in the list
+     */
+    "inList": number[] | null;
+    "invalid": number[] | null;
+}
+
 /**
  * PinList is a row of ombu_pin_lists with its current entry count.
  */
@@ -487,6 +531,11 @@ export interface Secrets {
      */
     "sshKey": string;
     "ami": string;
+}
+
+export interface StatusCount {
+    "status": string;
+    "count": number;
 }
 
 export interface ViciCampStatus {

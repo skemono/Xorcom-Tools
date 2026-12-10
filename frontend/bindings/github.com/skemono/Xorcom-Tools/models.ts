@@ -5,6 +5,18 @@
 // @ts-ignore: Unused imports
 import * as pbx$0 from "./pbx/models.js";
 
+export interface CSVHead {
+    "header": string[] | null;
+    "sample": (string[] | null)[] | null;
+
+    /**
+     * -1: no column looks like phones
+     */
+    "phoneCol": number;
+    "encoding": string;
+    "separator": string;
+}
+
 export interface CallbackPreview {
     "plan": pbx$0.CallbackPlan;
 
@@ -44,6 +56,20 @@ export interface CallbackView {
      * F-03's breakout IVR, nil = none
      */
     "ivr": pbx$0.CallbackIVR | null;
+}
+
+export interface ItemFail {
+    "line": number;
+    "leadId": number;
+    "phone": string;
+    "error": string;
+}
+
+export interface ItemsResult {
+    "folio": number;
+    "done": number;
+    "already": number;
+    "failed": ItemFail[] | null;
 }
 
 export interface LinkPreview {
@@ -96,6 +122,11 @@ export interface LinkView {
     "savedVici": string;
 }
 
+export interface LoadPreview {
+    "plan": pbx$0.LoadPlan;
+    "listId": string;
+}
+
 export interface PinApplyResult {
     "folio": number;
     "rows": pbx$0.PinRow[] | null;
@@ -128,6 +159,11 @@ export interface ProfilesView {
      * backup path of a corrupt profiles file, reported once
      */
     "recovered": string;
+}
+
+export interface ResetPreview {
+    "counts": pbx$0.StatusCount[] | null;
+    "total": number;
 }
 
 export interface SecretFlags {
