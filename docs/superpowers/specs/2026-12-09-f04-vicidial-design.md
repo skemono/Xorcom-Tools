@@ -137,10 +137,10 @@ The order leaves nothing able to dial until the end, and the remote agent is cre
 3. **Vici campaign `XCOM<S>`**:
    - RATIO, level 1 (one call per free line), `dial_prefix` `9<S>`, call time, dial timeout = ring time;
    - recording per toggle;
-   - dial statuses `NEW` plus `SINAG` when on, and a lead-recycle rule for `SINAG`.
+   - dial statuses `NEW` only, and a lead-recycle rule for `SINAG` when on: `SINAG` stays out of the dial statuses, so only the recycle rule dials it again, after its delay. Vici accepts the rule either way (lab).
 4. **Vici list `<S>001`**, active, in the campaign.
 5. **Vici remote agent users** `9<S>01…` (level 4, as in the lab) and **the remote agent**, INACTIVE.
-6. **Vici NTP allow** (only with the NTP toggle): `/etc/chrony.d/f04-<S>.conf` with `allow <xorcom ip>`, `chronyc allow`, and the firewall rule (section 8).
+6. **Vici NTP allow** (only with the NTP toggle): `/etc/chrony.d/f04-<S>.conf` with `allow <xorcom ip>`, a `chronyd` restart, and the firewall rule (section 8).
 7. **Xorcom trunk** to the Vici: IP peer, no registration, chosen class of service.
 8. **Xorcom destination**: the new ring group, with ringback or MoH, ring time, and hangup on no answer. A queue is only selected.
 9. **Xorcom intrusion whitelist**: the Vici IP.
@@ -170,7 +170,7 @@ Each line is stamped APLICADO, OMITIDO (already there) or FALLÓ from the read-b
 
 The reverse order. First, check through the API that the remote agent is INACTIVE and that the campaign has no live calls; otherwise refuse with "detenga la campaña en F-05".
 
-*(Builder's call)* Quitar **never deletes the list or its leads**. Deleting a list in `admin.php` also deletes its leads (to confirm in the lab step). Quitar sets the list inactive and keeps it with every lead and status, so nothing is lost. It deletes everything else: carrier, remote agent and its users, campaign, `SINAG` recycle rule, Vici NTP file and rule, and every Xorcom piece.
+*(Builder's call)* Quitar **never deletes the list or its leads**. Deleting a list in `admin.php` also deletes its leads (confirmed in the lab). Quitar sets the list inactive and keeps it with every lead and status, so nothing is lost. It deletes everything else: carrier, remote agent and its users, campaign, `SINAG` recycle rule, Vici NTP file and rule, and every Xorcom piece.
 
 ## 7. The agent-leg dialplan (Vici carrier entry)
 
@@ -205,9 +205,9 @@ exten => f04cid«S»,1,Set(CALLERID(name)=Cliente ${CALLERID(num)})   ; predial 
 
 - Only with the NTP toggle, and only toward the Xorcom IPs F-04 serves.
 - chrony: one file per site, `/etc/chrony.d/f04-<S>.conf`. The include `/etc/chrony.d/*.conf` exists on ViciBox.
-- Firewall: a rich rule in `zones/public.xml`, `source address=<xorcom ip>` + `service ntp` + `accept`. Back up the file first and validate the XML.
-  - If `firewall-cmd --state` answers, run `firewall-cmd --reload`.
-  - If not (the lab case), add the equivalent `nft` rule to `inet firewalld filter_IN_public_allow` and stamp a warning that firewalld is not responding.
+- Firewall: a rich rule in `zones/public.xml`, `source address=<xorcom ip>` + `service ntp` + `accept`, on one line tagged `<!-- utilidades-xorcom f04-<S> -->` (F-04 counts and removes only tagged lines). Back up the file first and validate the XML.
+  - If `firewall-cmd --state` answers, add the same rule at runtime with `firewall-cmd --add-rich-rule` (and `--remove-rich-rule` on Quitar). No `--reload`: the Vici is shared, and a reload drops every other runtime-only rule.
+  - If not (the lab case once), add the equivalent `nft` rule to `inet firewalld filter_IN_public_allow` and stamp a warning that firewalld is not responding.
 - Read-back: from the Xorcom, `chronyd -Q 'server <vici ip> iburst'` must report an offset instead of a timeout.
 
 ## 9. F-05 Listas ViciDial
