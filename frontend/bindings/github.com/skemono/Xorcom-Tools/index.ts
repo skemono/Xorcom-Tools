@@ -5,17 +5,22 @@ import * as CallbackService from "./callbackservice.js";
 import * as PinService from "./pinservice.js";
 import * as ProfileService from "./profileservice.js";
 import * as UpdateService from "./updateservice.js";
+import * as ViciLinkService from "./vicilinkservice.js";
 export {
     CallbackService,
     PinService,
     ProfileService,
-    UpdateService
+    UpdateService,
+    ViciLinkService
 };
 
 export type {
     CallbackPreview,
     CallbackResult,
     CallbackView,
+    LinkPreview,
+    LinkResult,
+    LinkView,
     PinApplyResult,
     PinPreview,
     ProfileView,

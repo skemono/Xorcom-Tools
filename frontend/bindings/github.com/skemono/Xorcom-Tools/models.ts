@@ -46,6 +46,46 @@ export interface CallbackView {
     "ivr": pbx$0.CallbackIVR | null;
 }
 
+export interface LinkPreview {
+    "plan": pbx$0.LinkPlan;
+    "route": string;
+    "new": number;
+    "skip": number;
+    "blocked": number;
+}
+
+export interface LinkResult {
+    "folio": number;
+    "steps": pbx$0.LinkStep[] | null;
+    "applied": number;
+    "skipped": number;
+    "failed": number;
+    "notRun": number;
+    "warnings": string[] | null;
+}
+
+export interface LinkView {
+    "vicis": pbx$0.ViciProfile[] | null;
+    "viciID": string;
+    "linked": boolean;
+
+    /**
+     * the two boxes share no address: they are different servers
+     */
+    "distinct": boolean;
+    "site": string;
+    "config": pbx$0.LinkConfig;
+    "destAuto": string;
+    "ntpOffered": boolean;
+    "pbx": pbx$0.LinkPBXState;
+    "vici": pbx$0.ViciState;
+
+    /**
+     * why no code is free
+     */
+    "noSite": string;
+}
+
 export interface PinApplyResult {
     "folio": number;
     "rows": pbx$0.PinRow[] | null;
