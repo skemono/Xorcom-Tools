@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -274,24 +275,29 @@ func (w *ViciWriter) modify(ctx context.Context, table, where string, query [][2
 	if err := setFields(f, set); err != nil {
 		return err
 	}
+	intended := make([]string, len(set))
+	for i, p := range set {
+		intended[i] = p[0]
+	}
+	return w.guardRow(ctx, table, where, intended, func() error { return w.post(ctx, append(f, submit), ok) })
+}
+
+// guardRow runs post, then re-reads the object over SQL and fails if any column changed but the intended ones.
+func (w *ViciWriter) guardRow(ctx context.Context, table, where string, intended []string, post func() error) error {
 	before, err := w.row(ctx, table, where)
 	if err != nil {
 		return err
 	}
-	if err := w.post(ctx, append(f, submit), ok); err != nil {
+	if err := post(); err != nil {
 		return err
 	}
 	after, err := w.row(ctx, table, where)
 	if err != nil {
 		return err
 	}
-	intended := map[string]bool{}
-	for _, p := range set {
-		intended[p[0]] = true
-	}
 	var changed []string
 	for k, v := range after {
-		if b := before[k]; !intended[k] && !guardIgnore[k] && v != b && !(isNull(v) && isNull(b)) {
+		if b := before[k]; !slices.Contains(intended, k) && !guardIgnore[k] && v != b && !(isNull(v) && isNull(b)) {
 			changed = append(changed, k)
 		}
 	}
@@ -366,7 +372,11 @@ func (w *ViciWriter) modifyCampaign(ctx context.Context, c LinkConfig) error {
 		if setFields(f, []kv{{"dial_status", "NEW"}}) != nil {
 			f = append(f, kv{"dial_status", "NEW"})
 		}
-		if _, err := w.web.Post(ctx, append(f, kv{"submit", "ADD"})); err != nil {
+		// the whole campaign form goes back: only dial_statuses may change
+		if err := w.guardRow(ctx, "vicidial_campaigns", where, []string{"dial_statuses"}, func() error {
+			_, err := w.web.Post(ctx, append(f, kv{"submit", "ADD"}))
+			return err
+		}); err != nil {
 			return err
 		}
 		if err := w.expectDialStatus(ctx, where, "NEW", true); err != nil {

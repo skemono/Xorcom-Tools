@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -68,14 +70,24 @@ func (cp *PortalSession) guardObject(ctx context.Context, table, key string, id 
 	}
 	saveErr := save()
 	after, err := objectSnapshot(ctx, cp.p, cp.sec, table, key, id, what, tables)
-	if err != nil {
-		if saveErr != nil {
-			return fmt.Errorf("%w; además, no se pudo verificar %s después de guardar: %v", saveErr, label, err)
-		}
-		return fmt.Errorf("no se pudo verificar %s después de guardar: %w", label, err)
+	var d []string
+	if err == nil {
+		d = snapChanges(before, after, allowed)
 	}
-	if d := snapChanges(before, after, allowed); len(d) > 0 {
-		msg := fmt.Sprintf("la PBX cambió campos que F-04 no pidió: %s (revise %s en el portal)", strings.Join(d, "; "), label)
+	return guardVerdict(saveErr, err, d, label)
+}
+
+// guardVerdict is the outcome of a guarded save: the save's own error, then a failed read-back or the
+// fields the save changed that F-04 did not ask for.
+func guardVerdict(saveErr, readErr error, changed []string, label string) error {
+	if readErr != nil {
+		if saveErr != nil {
+			return fmt.Errorf("%w; además, no se pudo verificar %s después de guardar: %v", saveErr, label, readErr)
+		}
+		return fmt.Errorf("no se pudo verificar %s después de guardar: %w", label, readErr)
+	}
+	if len(changed) > 0 {
+		msg := fmt.Sprintf("la PBX cambió campos que F-04 no pidió: %s (revise %s en el portal)", strings.Join(changed, "; "), label)
 		if saveErr != nil {
 			return fmt.Errorf("%w; además, %s", saveErr, msg)
 		}
@@ -96,6 +108,11 @@ func (cp *PortalSession) createViciTrunk(ctx context.Context, c LinkConfig) erro
 	}
 	if !hasField(f, "outgoing_username") {
 		return errors.New("el formulario de troncales del portal no es el esperado: no se guardó nada")
+	}
+	for _, k := range []string{"outgoing_trunk", "outgoing_qualify", "incoming_trunk", "incoming_qualify"} {
+		if !hasField(f, k) { // an unchecked toggle is left out of the form, and so out of the post
+			return fmt.Errorf("la PBX sirvió la troncal con %s apagado: no se creó nada", k)
+		}
 	}
 	for _, kv := range [][2]string{{"technology", "sip"}, {"description", trunkDesc(c.ViciName)}, {"class_of_service_id", strconv.Itoa(c.CosID)},
 		{"outgoing_username", "vicidial" + c.Site}, {"outgoing_host", c.ViciVoiceIP}, {"outgoing_port", "5060"},
@@ -227,9 +244,100 @@ func memberIDs(st LinkPBXState, nums []string) ([]string, error) {
 
 // ---- whitelists (applied at once by the portal, no Apply) ----
 
-var errIncompleteList = errors.New("la PBX no devolvió la lista completa: no se guardó nada")
+var errIncompleteForm = errors.New("la PBX no devolvió el formulario completo: no se guardó nada")
 
 var reIntrusionRow = regexp.MustCompile(`^intrusion\[([0-9]+)\]\[(host|whitelist_enabled)\]$`)
+
+// The tables a whitelist save rewrites, each with its own id column: left out of the comparison, since
+// the portal renumbers rows on a save.
+var (
+	intrusionTables = map[string]string{"ombu_intrusion_whitelist": "intrusion_whitelist_id"}
+	firewallTables  = map[string]string{"ombu_firewall_rules": "firewall_rule_id", "ombu_firewall_services": "firewall_service_id",
+		"ombu_firewall_whitelist": "firewall_whitelist_id"}
+)
+
+// tableRows reads every row of the tables in one SSH script: what a settings form must carry, and the
+// before and after of its save.
+func tableRows(ctx context.Context, p Profile, sec Secrets, tables map[string]string) (map[string][]map[string]string, error) {
+	names := slices.Sorted(maps.Keys(tables))
+	var b strings.Builder
+	for _, t := range names {
+		sqlSection(&b, t, "SELECT * FROM `"+t+"`;")
+	}
+	out, err := SSHExec(ctx, p, sec.SSH, sec.SSHKey, "bash -s", strings.NewReader(b.String()))
+	if err != nil {
+		return nil, fmt.Errorf("no se pudieron leer las listas de la PBX: %w", err)
+	}
+	secs, err := splitSections(out)
+	if err != nil {
+		return nil, err
+	}
+	if err := needSections(secs, "de la PBX", names...); err != nil {
+		return nil, err
+	}
+	rows := map[string][]map[string]string{}
+	for _, t := range names {
+		rows[t] = parseBatch(secs[t])
+	}
+	return rows, nil
+}
+
+// tableChanges lists the rows that differ between two reads (each table's id column left out); the rows
+// mine says are F-04's own are not compared.
+func tableChanges(tables map[string]string, before, after map[string][]map[string]string, mine func(table string, r map[string]string) bool) []string {
+	var out []string
+	for _, t := range slices.Sorted(maps.Keys(tables)) {
+		canon := func(r map[string]string) string {
+			cols := make([]string, 0, len(r))
+			for k, v := range r {
+				if k != tables[t] {
+					cols = append(cols, k+"="+strconv.Quote(v))
+				}
+			}
+			sort.Strings(cols)
+			return strings.Join(cols, " ")
+		}
+		n := map[string]int{}
+		for _, r := range before[t] {
+			if !mine(t, r) {
+				n[canon(r)]++
+			}
+		}
+		for _, r := range after[t] {
+			if !mine(t, r) {
+				n[canon(r)]--
+			}
+		}
+		for _, k := range slices.Sorted(maps.Keys(n)) {
+			switch {
+			case n[k] > 0:
+				out = append(out, fmt.Sprintf("%s: se quitó «%s»", t, k))
+			case n[k] < 0:
+				out = append(out, fmt.Sprintf("%s: apareció «%s»", t, k))
+			}
+		}
+	}
+	return out
+}
+
+// guardTables posts a settings form (save) and fails if any row of its tables changed besides F-04's own.
+func (cp *PortalSession) guardTables(ctx context.Context, tables map[string]string, before map[string][]map[string]string, label string,
+	mine func(string, map[string]string) bool, save func() error) error {
+	saveErr := save()
+	after, err := tableRows(ctx, cp.p, cp.sec, tables)
+	var d []string
+	if err == nil {
+		d = tableChanges(tables, before, after, mine)
+	}
+	return guardVerdict(saveErr, err, d, label)
+}
+
+func sqlText(s string) string {
+	if s == "NULL" {
+		return ""
+	}
+	return s
+}
 
 // settingsForm loads the served form (a settings page or an add form) of a class the way the portal menu does (pbx_request defaults:
 // getContent, mode add, data 0).
@@ -249,43 +357,62 @@ func (cp *PortalSession) saveSettings(ctx context.Context, f [][2]string, class 
 
 // setIntrusion adds ip to (add) or removes it from the Intrusion Detection whitelist: the whole form is
 // re-posted with or without its row. Rows are matched by host: the portal renumbers them on every save.
-func (cp *PortalSession) setIntrusion(ctx context.Context, ip string, add bool, known []string) error {
+func (cp *PortalSession) setIntrusion(ctx context.Context, ip string, add bool) error {
 	f, err := cp.settingsForm(ctx, "intrusion_detection", "intrusion_detection_form")
 	if err != nil {
 		return err
 	}
 	f = dropFields(f, func(name string, _ int) bool { return strings.HasPrefix(name, "intrusion[{{row-count-placeholder}}]") })
-	next, rows, hosts := 0, []string(nil), []string(nil) // rows: the index of the row holding ip
+	next, rows := 0, []string(nil) // rows: the index of the row holding ip
+	hosts, on := map[string]string{}, map[string]bool{}
 	for _, kv := range f {
 		if m := reIntrusionRow.FindStringSubmatch(kv[0]); m != nil {
 			n, _ := strconv.Atoi(m[1])
 			next = max(next, n+1)
-			if m[2] == "host" {
-				hosts = append(hosts, kv[1])
-				if kv[1] == ip {
-					rows = append(rows, m[1])
-				}
+			if m[2] == "whitelist_enabled" {
+				on[m[1]] = isYes(kv[1])
+				continue
+			}
+			hosts[m[1]] = kv[1]
+			if kv[1] == ip {
+				rows = append(rows, m[1])
 			}
 		}
 	}
-	for _, h := range known { // the post replaces every row: a form that lacks one would delete it
-		if !sliceHas(hosts, h) {
-			return errIncompleteList
+	if add && len(rows) > 0 || !add && len(rows) == 0 {
+		return nil
+	}
+	db, err := tableRows(ctx, cp.p, cp.sec, intrusionTables)
+	if err != nil {
+		return err
+	}
+	// the post replaces every row and setting: a form that lacks one would delete or reset it
+	for _, k := range []string{"maxretry", "findtime", "bantime", "destemail"} {
+		if !hasField(f, k) {
+			return errIncompleteForm
 		}
 	}
-	switch {
-	case add && len(rows) > 0, !add && len(rows) == 0:
-		return nil
-	case add:
+	for _, r := range db["ombu_intrusion_whitelist"] {
+		held := false
+		for n, h := range hosts {
+			held = held || (h == r["host"] && on[n] == isYes(r["whitelist_enabled"]))
+		}
+		if !held {
+			return errIncompleteForm
+		}
+	}
+	if add {
 		i := strconv.Itoa(next)
 		f = append(f, [2]string{"intrusion[" + i + "][host]", ip}, [2]string{"intrusion[" + i + "][whitelist_enabled]", "1"})
-	default:
+	} else {
 		f = dropFields(f, func(name string, _ int) bool {
 			m := reIntrusionRow.FindStringSubmatch(name)
 			return m != nil && sliceHas(rows, m[1])
 		})
 	}
-	return cp.saveSettings(ctx, f, "intrusion_detection")
+	return cp.guardTables(ctx, intrusionTables, db, "la lista blanca de Intrusion Detection",
+		func(_ string, r map[string]string) bool { return r["host"] == ip },
+		func() error { return cp.saveSettings(ctx, f, "intrusion_detection") })
 }
 
 func sliceHas(s []string, v string) bool {
@@ -298,49 +425,70 @@ func sliceHas(s []string, v string) bool {
 }
 
 // setFirewall adds ip to the firewall whitelist (described as F-04's) or removes F-04's own row for it.
-func (cp *PortalSession) setFirewall(ctx context.Context, ip string, add bool, known []XWhite) error {
+// on is firewalld running on the PBX: then the served form must carry the firewall's enabled switch.
+func (cp *PortalSession) setFirewall(ctx context.Context, ip string, add, on bool) error {
 	f, err := cp.settingsForm(ctx, "firewall", "firewall_form")
 	if err != nil {
 		return err
 	}
-	var hosts, descs []string
+	var hosts, descs, rules, services []string
 	for _, kv := range f {
 		switch kv[0] {
 		case "whitelist_host[]":
 			hosts = append(hosts, kv[1])
 		case "whitelist_description[]":
 			descs = append(descs, kv[1])
+		case "firewall_rule_id[]":
+			rules = append(rules, kv[1])
+		case "firewall_service_id[]":
+			services = append(services, kv[1])
 		}
 	}
-	for _, w := range known { // the post replaces rules, services and every row: a form that lacks one would delete it
-		in := false
+	row := func(host, desc string) int { // the form's whitelist row with that host and description, or -1
 		for i, h := range hosts {
-			in = in || (h == w.Host && i < len(descs) && descs[i] == w.Description)
+			if h == host && i < len(descs) && descs[i] == desc {
+				return i
+			}
 		}
-		if !in {
-			return errIncompleteList
+		return -1
+	}
+	k := row(ip, ViciCarrierDesc)
+	if add && sliceHas(hosts, ip) || !add && k < 0 {
+		return nil
+	}
+	db, err := tableRows(ctx, cp.p, cp.sec, firewallTables)
+	if err != nil {
+		return err
+	}
+	// the post replaces the switch, every rule, service and row: a form that lacks one would turn it off or delete it
+	if on && !hasField(f, "enabled") {
+		return errIncompleteForm
+	}
+	for _, r := range db["ombu_firewall_rules"] {
+		if !sliceHas(rules, r["firewall_rule_id"]) {
+			return errIncompleteForm
+		}
+	}
+	for _, r := range db["ombu_firewall_services"] {
+		if !sliceHas(services, r["firewall_service_id"]) {
+			return errIncompleteForm
+		}
+	}
+	for _, r := range db["ombu_firewall_whitelist"] {
+		if row(sqlText(r["host"]), sqlText(r["description"])) < 0 {
+			return errIncompleteForm
 		}
 	}
 	if add {
-		if sliceHas(hosts, ip) {
-			return nil
-		}
 		f = append(f, [2]string{"firewall_whitelist_id[]", ""}, [2]string{"whitelist_host[]", ip}, [2]string{"whitelist_description[]", ViciCarrierDesc})
 	} else {
-		k := -1
-		for i, h := range hosts {
-			if h == ip && i < len(descs) && descs[i] == ViciCarrierDesc {
-				k = i
-			}
-		}
-		if k < 0 {
-			return nil
-		}
 		f = dropFields(f, func(name string, n int) bool {
 			return n == k && (name == "firewall_whitelist_id[]" || name == "whitelist_host[]" || name == "whitelist_description[]")
 		})
 	}
-	return cp.saveSettings(ctx, f, "firewall")
+	return cp.guardTables(ctx, firewallTables, db, "el firewall", func(t string, r map[string]string) bool {
+		return t == "ombu_firewall_whitelist" && r["host"] == ip && r["description"] == ViciCarrierDesc
+	}, func() error { return cp.saveSettings(ctx, f, "firewall") })
 }
 
 // ---- NTP on the CompletePBX ----
@@ -452,13 +600,9 @@ func portalStep(ctx context.Context, p Profile, sec Secrets, ps *PortalSession, 
 	}
 	switch s.Kind {
 	case LkIntrusion:
-		var known []string
-		for _, w := range st.Intrusion {
-			known = append(known, w.Host)
-		}
-		return ps.setIntrusion(ctx, host, add, known)
+		return ps.setIntrusion(ctx, host, add)
 	case LkFirewall:
-		return ps.setFirewall(ctx, host, add, st.Firewall)
+		return ps.setFirewall(ctx, host, add, st.FirewallOn)
 	case LkTrunk:
 		t := st.siteTrunk(c.Site, host)
 		switch {

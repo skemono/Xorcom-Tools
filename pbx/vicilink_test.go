@@ -1522,6 +1522,22 @@ func TestViciWriterDialStatuses(t *testing.T) {
 	if got := strings.Join(l.log, " "); got != "GET 31 POST 41 GET 31 POST 41" || !l.newAdded {
 		t.Errorf("log %s newAdded %v", got, l.newAdded)
 	}
+
+	// the NEW re-post runs under the same column guard: only dial_statuses may change
+	l = newViciLab(t)
+	l.campRow = func() string {
+		if l.newAdded {
+			return "campaign_id\tdial_statuses\thopper_level\tdial_timeout\nXCOM42\t NEW -\t5\t25\n"
+		}
+		return row(" -")
+	}
+	err = l.w.Step(context.Background(), plan, step)
+	if err == nil || err.Error() != viciGuardErr+"hopper_level" {
+		t.Fatalf("err = %v", err)
+	}
+	if got := strings.Join(l.log, " "); got != "GET 31 POST 41" {
+		t.Errorf("nothing may run after the guard: %s", got)
+	}
 }
 
 func TestViciWriterDeleteNeedsConfirmation(t *testing.T) {
@@ -1573,7 +1589,8 @@ const trunkAddForm = `<form id="trunks_form"><input type="radio" name="technolog
 	`<input name="overwrite_cid" value="no"><input name="did_header" value="default"><input name="dial_profile_id" value="2">` +
 	`<input name="dtmfmode" value="auto"><input name="outgoing_username" value=""><input name="outgoing_host" value=""><input name="outgoing_port" value="">` +
 	`<input name="outgoing_insecure" value=""><input type="checkbox" name="outgoing_trunk" checked><input type="checkbox" name="outgoing_qualify" value="yes" checked>` +
-	`<input type="checkbox" name="incoming_trunk" value="1" checked><input type="checkbox" name="register_flag" value="yes" checked>` +
+	`<input type="checkbox" name="incoming_trunk" value="1" checked><input type="checkbox" name="incoming_qualify" value="yes" checked>` +
+	`<input type="checkbox" name="register_flag" value="yes" checked>` +
 	`<input name="class" value="trunks"><input name="method" value="put"><input name="mode" value="add"></form>`
 
 func TestPortalCreateViciTrunk(t *testing.T) {
@@ -1590,11 +1607,20 @@ func TestPortalCreateViciTrunk(t *testing.T) {
 		{"class_of_service_id", "10"}, {"cos_id_current", "3"}, {"ringtimer", "120"}, {"music_group_id", "1"},
 		{"overwrite_cid", "no"}, {"did_header", "default"}, {"dial_profile_id", "2"}, {"dtmfmode", "rfc2833"},
 		{"outgoing_username", "vicidial42"}, {"outgoing_host", "10.0.0.1"}, {"outgoing_port", "5060"}, {"outgoing_insecure", "port,invite"},
-		{"outgoing_trunk", "on"}, {"outgoing_qualify", "yes"}, {"incoming_trunk", "1"},
+		{"outgoing_trunk", "on"}, {"outgoing_qualify", "yes"}, {"incoming_trunk", "1"}, {"incoming_qualify", "yes"},
 		{"class", "trunks"}, {"method", "put"}, {"mode", "add"}, {"sip_codecs[]", "ulaw"}, {"baseurl", srv.URL}})
 	srv, calls = recPortalReplies(t, replyJSON(t, "<form id=\"trunks_form\"><input name=\"x\"></form>", ""))
 	if err := openFake(t, srv).createViciTrunk(context.Background(), c); err == nil || len(*calls) != 1 {
 		t.Fatalf("an unexpected form is never saved: %v", err)
+	}
+	// every toggle the trunk needs must come checked: F-04 posts the served form as is
+	for _, k := range []string{"outgoing_trunk", "outgoing_qualify", "incoming_trunk", "incoming_qualify"} {
+		off := regexp.MustCompile(`(name="`+regexp.QuoteMeta(k)+`"[^>]*) checked>`).ReplaceAllString(trunkAddForm, "$1>")
+		srv, calls = recPortalReplies(t, replyJSON(t, off, ""))
+		err := openFake(t, srv).createViciTrunk(context.Background(), c)
+		if err == nil || err.Error() != "la PBX sirvió la troncal con "+k+" apagado: no se creó nada" || len(*calls) != 1 {
+			t.Errorf("%s off: %v, %d requests", k, err, len(*calls))
+		}
 	}
 }
 
@@ -1695,65 +1721,168 @@ func TestPortalEditRingGroupGuard(t *testing.T) {
 	}
 }
 
-func TestPortalWhitelists(t *testing.T) {
-	intr := `<form id="intrusion_detection_form"><input name="enabled" value="1"><input name="maxretry" value="5">` +
+// tablesPBX answers the settings-table reads (SELECT * per table, sections included) with rows().
+func tablesPBX(t *testing.T, rows func() string) Profile {
+	addr, fp := fakeSSH(t, func(cmd string, in []byte) (string, string, int) { return rows(), "", 0 })
+	return sshProfile(t, addr, fp)
+}
+
+// sshPortal is a portal session whose SSH reads go to p.
+func sshPortal(t *testing.T, srv *httptest.Server, p Profile) *PortalSession {
+	cp := openFake(t, srv)
+	cp.p, cp.sec = p, Secrets{SSH: "pw"}
+	return cp
+}
+
+const (
+	intrForm = `<form id="intrusion_detection_form"><input name="enabled" value="1"><input name="maxretry" value="5"><input name="findtime" value="600">` +
+		`<input name="bantime" value="3600"><input name="destemail" value="">` +
 		`<input name="intrusion[0][host]" value="10.0.0.9"><input name="intrusion[0][whitelist_enabled]" value="1">` +
 		`<input name="intrusion[{{row-count-placeholder}}][host]" value=""><input name="intrusion[{{row-count-placeholder}}][whitelist_enabled]" value="1">` +
 		`<input name="class" value="intrusion_detection"><input name="method" value="put"><input name="mode" value="add"></form>`
-	ctx := context.Background()
-	srv, calls := recPortalReplies(t, replyJSON(t, intr, ""), replyJSON(t, "", "Configuration has been updated and activated."))
-	cp := openFake(t, srv)
-	if err := cp.setIntrusion(ctx, "10.0.0.1", true, []string{"10.0.0.9"}); err != nil {
-		t.Fatal(err)
-	}
-	wantFields(t, (*calls)[0], [][2]string{{"class", "intrusion_detection"}, {"method", "getContent"}, {"mode", "add"}, {"data", "0"}, {"baseurl", srv.URL}})
-	wantFields(t, lastCall(t, calls), [][2]string{{"enabled", "1"}, {"maxretry", "5"}, {"intrusion[0][host]", "10.0.0.9"}, {"intrusion[0][whitelist_enabled]", "1"},
-		{"class", "intrusion_detection"}, {"method", "put"}, {"mode", "add"}, {"intrusion[1][host]", "10.0.0.1"}, {"intrusion[1][whitelist_enabled]", "1"}, {"baseurl", srv.URL}})
-	// already listed: nothing is saved; delete drops that host's rows only
-	srv, calls = recPortalReplies(t, replyJSON(t, intr, ""), replyJSON(t, intr, ""), replyJSON(t, "", "Configuration has been updated and activated."))
-	cp = openFake(t, srv)
-	if err := cp.setIntrusion(ctx, "10.0.0.9", true, nil); err != nil || len(*calls) != 1 {
-		t.Fatalf("an existing host is not added again: %v, %d requests", err, len(*calls))
-	}
-	if err := cp.setIntrusion(ctx, "10.0.0.9", false, []string{"10.0.0.9"}); err != nil {
-		t.Fatal(err)
-	}
-	wantFields(t, lastCall(t, calls), [][2]string{{"enabled", "1"}, {"maxretry", "5"},
-		{"class", "intrusion_detection"}, {"method", "put"}, {"mode", "add"}, {"baseurl", srv.URL}})
-
-	fw := `<form id="firewall_form"><input name="enabled" value="1"><input name="rules[0]" value="x">` +
+	intrHead = sectionMark + "ombu_intrusion_whitelist\nintrusion_whitelist_id\thost\twhitelist_enabled\n"
+	fwForm   = `<form id="firewall_form"><input type="checkbox" name="enabled" value="1" checked>` +
+		`<input type="hidden" name="firewall_rule_id[]" value="1"><input name="rule_service[]" value="5"><input name="rule_destination[0]" value="">` +
+		`<input type="hidden" name="firewall_service_id[]" value="5"><input name="service_name[]" value="MySQL">` +
 		`<input type="hidden" name="firewall_whitelist_id[]" value="3"><input name="whitelist_host[]" value="10.0.0.5"><input name="whitelist_description[]" value="otro">` +
 		`<input type="hidden" name="firewall_whitelist_id[]" value="4"><input name="whitelist_host[]" value="10.0.0.1"><input name="whitelist_description[]" value="Utilidades XORCOM F-04">` +
 		`<input name="class" value="firewall"><input name="method" value="put"><input name="mode" value="add"></form>`
-	srv, calls = recPortalReplies(t, replyJSON(t, fw, ""), replyJSON(t, "", "Configuration has been applied"))
-	cp = openFake(t, srv)
-	if err := cp.setFirewall(ctx, "10.0.0.7", true, []XWhite{{Host: "10.0.0.5", Description: "otro"}, {Host: "10.0.0.1", Description: "Utilidades XORCOM F-04"}}); err != nil {
+	fwRules    = sectionMark + "ombu_firewall_rules\nfirewall_rule_id\trule_service\trule_source\trule_action\n1\t5\t\taccept\n"
+	fwServices = sectionMark + "ombu_firewall_services\nfirewall_service_id\tservice_name\tservice_protocol\tservice_port\n5\tMySQL\ttcp\t3306\n"
+	fwWhite    = sectionMark + "ombu_firewall_whitelist\nfirewall_whitelist_id\thost\tdescription\n3\t10.0.0.5\totro\n4\t10.0.0.1\tUtilidades XORCOM F-04\n"
+)
+
+func TestPortalWhitelists(t *testing.T) {
+	ctx := context.Background()
+	saved := replyJSON(t, "", "Configuration has been updated and activated.")
+	// rows before the post, and after it (the portal renumbers the intrusion ids on every save)
+	srv, calls := recPortalReplies(t, replyJSON(t, intrForm, ""), saved)
+	db := func() string {
+		if len(*calls) > 1 {
+			return intrHead + "7\t10.0.0.9\t1\n8\t10.0.0.1\t1\n"
+		}
+		return intrHead + "1\t10.0.0.9\t1\n"
+	}
+	cp := sshPortal(t, srv, tablesPBX(t, func() string { return db() }))
+	if err := cp.setIntrusion(ctx, "10.0.0.1", true); err != nil {
+		t.Fatal(err)
+	}
+	wantFields(t, (*calls)[0], [][2]string{{"class", "intrusion_detection"}, {"method", "getContent"}, {"mode", "add"}, {"data", "0"}, {"baseurl", srv.URL}})
+	wantFields(t, lastCall(t, calls), [][2]string{{"enabled", "1"}, {"maxretry", "5"}, {"findtime", "600"}, {"bantime", "3600"}, {"destemail", ""},
+		{"intrusion[0][host]", "10.0.0.9"}, {"intrusion[0][whitelist_enabled]", "1"},
+		{"class", "intrusion_detection"}, {"method", "put"}, {"mode", "add"}, {"intrusion[1][host]", "10.0.0.1"}, {"intrusion[1][whitelist_enabled]", "1"}, {"baseurl", srv.URL}})
+	// already listed: nothing is saved; delete drops that host's rows only
+	srv, calls = recPortalReplies(t, replyJSON(t, intrForm, ""), replyJSON(t, intrForm, ""), saved)
+	db = func() string {
+		if len(*calls) > 2 {
+			return intrHead
+		}
+		return intrHead + "1\t10.0.0.9\t1\n"
+	}
+	cp = sshPortal(t, srv, tablesPBX(t, func() string { return db() }))
+	if err := cp.setIntrusion(ctx, "10.0.0.9", true); err != nil || len(*calls) != 1 {
+		t.Fatalf("an existing host is not added again: %v, %d requests", err, len(*calls))
+	}
+	if err := cp.setIntrusion(ctx, "10.0.0.9", false); err != nil {
+		t.Fatal(err)
+	}
+	wantFields(t, lastCall(t, calls), [][2]string{{"enabled", "1"}, {"maxretry", "5"}, {"findtime", "600"}, {"bantime", "3600"}, {"destemail", ""},
+		{"class", "intrusion_detection"}, {"method", "put"}, {"mode", "add"}, {"baseurl", srv.URL}})
+
+	fwDB := func(rules, services, white string) func() string {
+		return func() string { return fwRules + rules + fwServices + services + fwWhite + white }
+	}
+	srv, calls = recPortalReplies(t, replyJSON(t, fwForm, ""), replyJSON(t, "", "Configuration has been applied"))
+	cp = sshPortal(t, srv, tablesPBX(t, func() string {
+		if len(*calls) > 1 {
+			return fwDB("", "", "9\t10.0.0.7\tUtilidades XORCOM F-04\n")()
+		}
+		return fwDB("", "", "")()
+	}))
+	if err := cp.setFirewall(ctx, "10.0.0.7", true, true); err != nil {
 		t.Fatal(err)
 	}
 	wantFields(t, (*calls)[0], [][2]string{{"class", "firewall"}, {"method", "getContent"}, {"mode", "add"}, {"data", "0"}, {"baseurl", srv.URL}})
-	wantFields(t, lastCall(t, calls), [][2]string{{"enabled", "1"}, {"rules[0]", "x"},
+	wantFields(t, lastCall(t, calls), [][2]string{{"enabled", "1"},
+		{"firewall_rule_id[]", "1"}, {"rule_service[]", "5"}, {"rule_destination[0]", ""}, {"firewall_service_id[]", "5"}, {"service_name[]", "MySQL"},
 		{"firewall_whitelist_id[]", "3"}, {"whitelist_host[]", "10.0.0.5"}, {"whitelist_description[]", "otro"},
 		{"firewall_whitelist_id[]", "4"}, {"whitelist_host[]", "10.0.0.1"}, {"whitelist_description[]", "Utilidades XORCOM F-04"},
 		{"class", "firewall"}, {"method", "put"}, {"mode", "add"},
 		{"firewall_whitelist_id[]", ""}, {"whitelist_host[]", "10.0.0.7"}, {"whitelist_description[]", "Utilidades XORCOM F-04"}, {"baseurl", srv.URL}})
-	srv, calls = recPortalReplies(t, replyJSON(t, fw, ""), replyJSON(t, "", "Configuration has been applied"))
-	cp = openFake(t, srv)
-	if err := cp.setFirewall(ctx, "10.0.0.1", false, []XWhite{{Host: "10.0.0.5", Description: "otro"}, {Host: "10.0.0.1", Description: "Utilidades XORCOM F-04"}}); err != nil {
+	srv, calls = recPortalReplies(t, replyJSON(t, fwForm, ""), replyJSON(t, "", "Configuration has been applied"))
+	cp = sshPortal(t, srv, tablesPBX(t, func() string {
+		if len(*calls) > 1 {
+			return strings.Replace(fwDB("", "", "")(), "4\t10.0.0.1\tUtilidades XORCOM F-04\n", "", 1)
+		}
+		return fwDB("", "", "")()
+	}))
+	if err := cp.setFirewall(ctx, "10.0.0.1", false, true); err != nil {
 		t.Fatal(err)
 	}
-	wantFields(t, lastCall(t, calls), [][2]string{{"enabled", "1"}, {"rules[0]", "x"},
+	wantFields(t, lastCall(t, calls), [][2]string{{"enabled", "1"},
+		{"firewall_rule_id[]", "1"}, {"rule_service[]", "5"}, {"rule_destination[0]", ""}, {"firewall_service_id[]", "5"}, {"service_name[]", "MySQL"},
 		{"firewall_whitelist_id[]", "3"}, {"whitelist_host[]", "10.0.0.5"}, {"whitelist_description[]", "otro"},
 		{"class", "firewall"}, {"method", "put"}, {"mode", "add"}, {"baseurl", srv.URL}})
-	// the fetched form lacks a row the PBX has: nothing is posted (the post would delete that row)
-	srv, calls = recPortalReplies(t, replyJSON(t, fw, ""), replyJSON(t, "", "x"))
-	if err := openFake(t, srv).setFirewall(ctx, "10.0.0.7", true, []XWhite{{Host: "10.0.0.2", Description: "x"}}); err == nil ||
-		!strings.Contains(err.Error(), "no devolvió la lista completa") || len(*calls) != 1 {
-		t.Fatalf("firewall: %v, %d requests", err, len(*calls))
+}
+
+// The served form must hold every row (and setting) the PBX has: the post replaces them all, so nothing is
+// posted when one is missing.
+func TestPortalWhitelistsRefuseIncompleteForm(t *testing.T) {
+	ctx := context.Background()
+	const want = "la PBX no devolvió el formulario completo: no se guardó nada"
+	for name, c := range map[string]struct{ form, rows string }{
+		"intrusion row":      {intrForm, intrHead + "1\t10.0.0.9\t1\n2\t10.0.0.3\t1\n"},
+		"intrusion disabled": {intrForm, intrHead + "1\t10.0.0.9\t0\n"},
+		"intrusion setting":  {strings.Replace(intrForm, `<input name="bantime" value="3600">`, "", 1), intrHead + "1\t10.0.0.9\t1\n"},
+	} {
+		srv, calls := recPortalReplies(t, replyJSON(t, c.form, ""), replyJSON(t, "", "x"))
+		err := sshPortal(t, srv, tablesPBX(t, func() string { return c.rows })).setIntrusion(ctx, "10.0.0.7", true)
+		if err == nil || err.Error() != want || len(*calls) != 1 {
+			t.Errorf("%s: %v, %d requests", name, err, len(*calls))
+		}
 	}
-	srv, calls = recPortalReplies(t, replyJSON(t, intr, ""), replyJSON(t, "", "x"))
-	if err := openFake(t, srv).setIntrusion(ctx, "10.0.0.7", true, []string{"10.0.0.9", "10.0.0.3"}); err == nil ||
-		!strings.Contains(err.Error(), "no devolvió la lista completa") || len(*calls) != 1 {
-		t.Fatalf("intrusion: %v, %d requests", err, len(*calls))
+	for name, c := range map[string]struct {
+		form, rows string
+		on         bool
+	}{
+		"rule":      {fwForm, fwRules + "2\t5\t10.0.0.8\tdrop\n" + fwServices + fwWhite, false},
+		"service":   {fwForm, fwRules + fwServices + "6\tSSH\ttcp\t22\n" + fwWhite, false},
+		"whitelist": {fwForm, fwRules + fwServices + fwWhite + "5\t10.0.0.2\tx\n", false},
+		"enabled":   {strings.Replace(fwForm, " checked>", ">", 1), fwRules + fwServices + fwWhite, true},
+	} {
+		srv, calls := recPortalReplies(t, replyJSON(t, c.form, ""), replyJSON(t, "", "x"))
+		err := sshPortal(t, srv, tablesPBX(t, func() string { return c.rows })).setFirewall(ctx, "10.0.0.7", true, c.on)
+		if err == nil || err.Error() != want || len(*calls) != 1 {
+			t.Errorf("%s: %v, %d requests", name, err, len(*calls))
+		}
+	}
+}
+
+// Both saves are wrapped in a before/after read: anything besides F-04's own row is named.
+func TestPortalWhitelistsGuard(t *testing.T) {
+	ctx := context.Background()
+	srv, calls := recPortalReplies(t, replyJSON(t, intrForm, ""), replyJSON(t, "", "ok"))
+	cp := sshPortal(t, srv, tablesPBX(t, func() string {
+		if len(*calls) > 1 {
+			return intrHead + "7\t10.0.0.9\t0\n8\t10.0.0.1\t1\n"
+		}
+		return intrHead + "1\t10.0.0.9\t1\n"
+	}))
+	err := cp.setIntrusion(ctx, "10.0.0.1", true)
+	if err == nil || !strings.Contains(err.Error(), "la PBX cambió campos que F-04 no pidió: ombu_intrusion_whitelist") ||
+		!strings.Contains(err.Error(), `whitelist_enabled="0"`) || strings.Contains(err.Error(), "10.0.0.1") {
+		t.Fatalf("intrusion: %v", err)
+	}
+	srv, calls = recPortalReplies(t, replyJSON(t, fwForm, ""), replyJSON(t, "", "ok"))
+	cp = sshPortal(t, srv, tablesPBX(t, func() string {
+		if len(*calls) > 1 {
+			return strings.Replace(fwRules, "\taccept\n", "\tdrop\n", 1) + fwServices + fwWhite + "9\t10.0.0.7\tUtilidades XORCOM F-04\n"
+		}
+		return fwRules + fwServices + fwWhite
+	}))
+	err = cp.setFirewall(ctx, "10.0.0.7", true, true)
+	if err == nil || !strings.Contains(err.Error(), "la PBX cambió campos que F-04 no pidió: ombu_firewall_rules") || !strings.Contains(err.Error(), "drop") {
+		t.Fatalf("firewall: %v", err)
 	}
 }
 
@@ -1812,9 +1941,14 @@ func TestLinkStepRunnerRoutes(t *testing.T) {
 	var script, ntp string
 	ntp = "STEP -42\nBUSY\n"
 	addr, fp := fakeSSH(t, func(cmd string, in []byte) (string, string, int) {
-		if strings.Contains(string(in), "chronyc waitsync") {
+		switch {
+		case strings.Contains(string(in), "chronyc waitsync"):
 			script = string(in)
 			return ntp, "", 0
+		case strings.Contains(string(in), "FROM `ombu_firewall_whitelist`"):
+			return fwRules + fwServices + sectionMark + "ombu_firewall_whitelist\nfirewall_whitelist_id\thost\tdescription\n3\t10.0.0.1\tUtilidades XORCOM F-04\n", "", 0
+		case strings.Contains(string(in), "FROM `ombu_intrusion_whitelist`"):
+			return intrHead + "1\t10.0.0.1\tyes\n2\t10.0.0.9\tno\n", "", 0
 		}
 		return cannedLink(""), "", 0
 	})
@@ -1866,19 +2000,20 @@ func TestLinkStepRunnerRoutes(t *testing.T) {
 		t.Fatalf("a trunk of another host is not F-04's: %v, %d requests", err, len(*calls))
 	}
 	// whitelists: the form comes from the portal, the existing rows from the PBX state
-	fw := `<form id="firewall_form"><input name="enabled" value="1">` +
+	fw := `<form id="firewall_form"><input name="enabled" value="1"><input name="firewall_rule_id[]" value="1"><input name="firewall_service_id[]" value="5">` +
 		`<input name="firewall_whitelist_id[]" value="3"><input name="whitelist_host[]" value="10.0.0.1"><input name="whitelist_description[]" value="Utilidades XORCOM F-04">` +
 		`<input name="class" value="firewall"><input name="method" value="put"><input name="mode" value="add"></form>`
 	srv2, calls2 := recPortalReplies(t, replyJSON(t, fw, ""))
-	only2 := LinkStepRunner(p, Secrets{SSH: "pw"}, openFake(t, srv2), vw, LinkPlan{Config: LinkConfig{Site: "42"}})
+	only2 := LinkStepRunner(p, Secrets{SSH: "pw"}, sshPortal(t, srv2, p), vw, LinkPlan{Config: LinkConfig{Site: "42"}})
 	if err := only2(ctx, LinkStep{Kind: LkFirewall, Box: "pbx", Action: ActRemove, Before: "10.0.0.1"}); err != nil {
 		t.Fatal(err)
 	}
-	wantFields(t, lastCall(t, calls2), [][2]string{{"enabled", "1"}, {"class", "firewall"}, {"method", "put"}, {"mode", "add"}, {"baseurl", srv2.URL}})
-	// the PBX has an intrusion row (10.0.0.9) that the served form lacks: nothing is posted
-	intr := `<form id="intrusion_detection_form"><input name="enabled" value="1"><input name="intrusion[0][host]" value="10.0.0.1"></form>`
+	wantFields(t, lastCall(t, calls2), [][2]string{{"enabled", "1"}, {"firewall_rule_id[]", "1"}, {"firewall_service_id[]", "5"},
+		{"class", "firewall"}, {"method", "put"}, {"mode", "add"}, {"baseurl", srv2.URL}})
+	// the PBX has intrusion rows (10.0.0.1, 10.0.0.9) that the served form lacks: nothing is posted
+	intr := `<form id="intrusion_detection_form"><input name="enabled" value="1"><input name="intrusion[0][host]" value="10.0.0.5"></form>`
 	srv3, calls3 := recPortalReplies(t, replyJSON(t, intr, ""))
-	only3 := LinkStepRunner(p, Secrets{SSH: "pw"}, openFake(t, srv3), vw, LinkPlan{Config: c})
+	only3 := LinkStepRunner(p, Secrets{SSH: "pw"}, sshPortal(t, srv3, p), vw, LinkPlan{Config: c})
 	if err := only3(ctx, LinkStep{Kind: LkIntrusion, Box: "pbx", Action: ActCreate}); err == nil || len(*calls3) != 1 {
 		t.Fatalf("an incomplete list is refused: %v, %d requests", err, len(*calls3))
 	}
