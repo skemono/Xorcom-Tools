@@ -153,7 +153,7 @@ func viciStateScript(a ViciAsk) string {
 	q("server", "SELECT server_ip FROM servers;")
 	// account_entry: only its host line for every carrier; the whole entry for the F-04 ones alone
 	q("carriers", "SELECT carrier_id, carrier_name, IFNULL(carrier_description, '') AS carrier_description, active, "+
-		"IFNULL(dialplan_entry, '') AS dialplan_entry, IFNULL(REGEXP_SUBSTR(account_entry, '(?m)^"+carrierHostKey+".*$'), '') AS host FROM vicidial_server_carriers;")
+		"IFNULL(dialplan_entry, '') AS dialplan_entry, "+carrierHostSQL+" FROM vicidial_server_carriers;")
 	q("account", "SELECT carrier_id, account_entry FROM vicidial_server_carriers WHERE carrier_description = '"+ViciCarrierDesc+"';")
 	q("campaigns", "SELECT campaign_id, campaign_name, active, IFNULL(dial_prefix, '') AS dial_prefix, IFNULL(local_call_time, '') AS local_call_time, "+
 		"IFNULL(campaign_recording, '') AS campaign_recording, IFNULL(dial_statuses, '') AS dial_statuses, IFNULL(dial_method, '') AS dial_method, "+
@@ -277,7 +277,7 @@ func parseViciState(out string, probes []string) (ViciState, error) {
 	}
 	for _, r := range parseBatch(sec["carriers"]) {
 		st.Carriers = append(st.Carriers, ViciCarrier{ID: r["carrier_id"], Name: r["carrier_name"], Description: r["carrier_description"],
-			Host: strings.TrimRight(strings.TrimPrefix(r["host"], carrierHostKey), "\r"), Account: accounts[r["carrier_id"]], Dialplan: r["dialplan_entry"], Active: isYes(r["active"])})
+			Host: carrierHost(r["host"]), Account: accounts[r["carrier_id"]], Dialplan: r["dialplan_entry"], Active: isYes(r["active"])})
 	}
 	for _, r := range parseBatch(sec["campaigns"]) {
 		st.Campaigns = append(st.Campaigns, ViciCampaign{ID: r["campaign_id"], Name: r["campaign_name"], DialPrefix: r["dial_prefix"],

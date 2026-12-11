@@ -118,12 +118,25 @@ func (c LinkConfig) Validate() error {
 	return nil
 }
 
-// carrierHostKey starts the account line that names the PBX; the Vici's SQL reads only that line.
+// carrierHostKey starts the account line that names the PBX in F-04's carrier.
 // carrierProtocol is the carrier's protocol in admin.php: PJSIP on 5060 is ViciBox 13's default stack.
+// carrierHostSQL reads, for any carrier, the line PJSIP matches incoming calls by: remote_hosts (PJSIP_WIZ) or
+// an identify's match, as ViciDial's own examples write them ("remote_hosts = 10.10.10.15:5060").
 const (
 	carrierHostKey  = "remote_hosts="
 	carrierProtocol = "PJSIP_WIZ"
+	carrierHostSQL  = "IFNULL(REGEXP_SUBSTR(account_entry, '(?m)^[[:blank:]]*(remote_hosts|match)[[:blank:]]*=.*$'), '') AS host"
 )
+
+// carrierHost is the first host of a carrierHostSQL line, without port, mask or the rest of the list.
+func carrierHost(line string) string {
+	_, v, _ := strings.Cut(line, "=")
+	v = strings.TrimSpace(v)
+	if i := strings.IndexAny(v, ",:/ \t\r"); i >= 0 {
+		v = v[:i]
+	}
+	return v
+}
 
 // CarrierAccount renders the account entry of the Vici carrier, a PJSIP_WIZ one: remote_hosts gives the
 // endpoint a static contact (port 5060) and an identify, so the PBX's calls match it by IP, with no auth

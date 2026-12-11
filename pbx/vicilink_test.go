@@ -1343,6 +1343,7 @@ func viciReply(key string) string {
 	case "GET 341111111111":
 		return page(form(hidden("ADD", "441111111111"), hidden("carrier_id", "XCOM42"), text("carrier_name", "XCOM42"),
 			`<textarea name="account_entry">[xorcom42]</textarea><textarea name="dialplan_entry">exten => old</textarea>`,
+			`<select name="protocol"><option selected>SIP</option><option>PJSIP</option><option>PJSIP_WIZ</option><option>IAX2</option></select>`,
 			`<select name="active"><option value="Y">Y</option><option value="N" selected>N</option></select>`))
 	case "GET 11":
 		return page(form(hidden("ADD", "21"), text("park_ext", ""), text("campaign_id", ""), text("campaign_name", ""), text("campaign_description", ""),
@@ -1424,7 +1425,8 @@ func TestViciWriterCreatesInOrder(t *testing.T) {
 		t.Fatalf("requests:\n%s\nwant:\n%s", strings.Join(l.log, "\n"), strings.Join(want, "\n"))
 	}
 	add := l.bodies["POST 241111111111"]
-	if strings.Contains(add, "active=") || !strings.Contains(add, "server_ip=10.0.0.1") || !strings.Contains(add, "dialplan_entry="+url.QueryEscape(plan.Dialplan)) || !strings.Contains(add, "%0A") {
+	if strings.Contains(add, "active=") || !strings.Contains(add, "server_ip=10.0.0.1") || !strings.Contains(add, "dialplan_entry="+url.QueryEscape(plan.Dialplan)) || !strings.Contains(add, "%0A") ||
+		!strings.Contains(add, "protocol=PJSIP_WIZ") {
 		t.Errorf("carrier add body: %s", add)
 	}
 	if !strings.Contains(l.bodies["POST 441111111111"], "active=Y") || !strings.Contains(l.bodies["POST 45"], "active=Y") {
@@ -1516,6 +1518,28 @@ func TestViciWriterGuardIgnoresViciNormalizing(t *testing.T) {
 	plan := mustPlan(t, vs, ps, c)
 	if err := l.w.Step(context.Background(), plan, stepOf(plan, LkCampaign)); err != nil {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// Re-Aplicar over an installed carrier re-posts the fetched form with F-04's text and PJSIP_WIZ, whatever
+// protocol the carrier had.
+func TestViciWriterCarrierModifyIsPJSIP(t *testing.T) {
+	l := newViciLab(t)
+	vs, ps := installed42()
+	c := cfg42()
+	c.RingTime = 30
+	plan := mustPlan(t, vs, ps, c)
+	if err := l.w.Step(context.Background(), plan, stepOf(plan, LkCarrier)); err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	b := l.bodies["POST 441111111111"]
+	for _, f := range []string{"protocol=PJSIP_WIZ", "account_entry=" + url.QueryEscape(plan.Account), "dialplan_entry=" + url.QueryEscape(plan.Dialplan), "active=Y"} {
+		if !strings.Contains(b, f) {
+			t.Errorf("carrier modify lacks %s: %s", f, b)
+		}
+	}
+	if strings.Contains(b, "protocol=SIP&") {
+		t.Errorf("the old protocol was posted too: %s", b)
 	}
 }
 

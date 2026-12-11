@@ -488,7 +488,7 @@ func TestReadViciStateOneSession(t *testing.T) {
 		t.Fatalf("one SSH session running the script from stdin, got %q", cmds)
 	}
 	for _, s := range []string{"ip route get 10.0.0.2", `dialplan show 9425555@default`, `dialplan show 7000@default`, `pjsip show aor xorcom42`, `pjsip show transports`,
-		"timeout 5 firewall-cmd --state", "REGEXP_SUBSTR(account_entry, '(?m)^remote_hosts=.*$')", "<<'SQL'", "sounds_web_directory",
+		"timeout 5 firewall-cmd --state", "REGEXP_SUBSTR(account_entry, '(?m)^[[:blank:]]*(remote_hosts|match)[[:blank:]]*=.*$')", "<<'SQL'", "sounds_web_directory",
 		"grep -F 'utilidades-xorcom f04-' /etc/firewalld/zones/public.xml"} {
 		if !strings.Contains(script, s) {
 			t.Errorf("script lacks %q", s)
@@ -682,6 +682,24 @@ func TestViciRights(t *testing.T) {
 	for _, c := range []string{"modify_campaigns", "delete_campaigns", "delete_lists", "delete_remote_agents", "ast_admin_access", "modify_carriers", "modify_dial_prefix"} {
 		if !strings.Contains(viciRightsSQL("admin"), c) {
 			t.Errorf("rights SQL lacks %s", c)
+		}
+	}
+}
+
+// The far end of a carrier is its PJSIP identify: remote_hosts (PJSIP_WIZ) or match (plain PJSIP), written the way
+// ViciDial's own examples write them. A hand-made one aimed at the PBX must read as aimed at it.
+func TestCarrierHost(t *testing.T) {
+	for in, want := range map[string]string{
+		"remote_hosts=10.0.0.2":                   "10.0.0.2",
+		"remote_hosts=10.0.0.2\r":                 "10.0.0.2",
+		"remote_hosts = 10.0.0.2:5060":            "10.0.0.2",
+		"  remote_hosts = 10.0.0.2:5060,10.0.0.3": "10.0.0.2",
+		"match = 10.0.0.2":                        "10.0.0.2",
+		"match=10.0.0.2/32":                       "10.0.0.2",
+		"":                                        "",
+	} {
+		if got := carrierHost(in); got != want {
+			t.Errorf("carrierHost(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
