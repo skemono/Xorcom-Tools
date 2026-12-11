@@ -1502,12 +1502,13 @@ func TestViciWriterModifyGuard(t *testing.T) {
 // The Vici's own campaign form rewrites these columns on the first save after an add (lab, 2.14); not F-04's doing.
 func TestViciWriterGuardIgnoresViciNormalizing(t *testing.T) {
 	l := newViciLab(t)
-	const head = "campaign_id\tdial_statuses\thopper_level\tdial_timeout\ttimer_action_seconds\tamd_callmenu\tamd_inbound_group\tdial_status_a\tinbound_no_agents_no_dial_container\n"
+	const head = "campaign_id\tdial_statuses\thopper_level\tdial_timeout\ttimer_action_seconds\tamd_callmenu\tamd_inbound_group\tdial_status_a\tinbound_no_agents_no_dial_container\tamd_status_map\n"
 	l.campRow = func() string {
 		if l.bodies["POST 41"] == "" {
-			return head + "XCOM42\t NEW -\t1\t25\t-1\t\t\tNEW\t---DISABLED---\n"
+			return head + "XCOM42\t NEW -\t1\t25\t-1\t\t\tNEW\t---DISABLED---\tDISABLED\n"
 		}
-		return head + "XCOM42\t NEW -\t1\t25\t1\t---NONE---\t---NONE---\t\t\n"
+		// 2.14-969a (ViciBox 13): the AMD status map's DISABLED option posts ""
+		return head + "XCOM42\t NEW -\t1\t25\t1\t---NONE---\t---NONE---\t\t\t\n"
 	}
 	vs, ps := installed42()
 	c := cfg42()
