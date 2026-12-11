@@ -260,7 +260,8 @@ var (
 // ombu_firewall_whitelist empty (lab, 2026-12-11). fwDirectTable reads those hosts like a one-column table.
 const (
 	fwDirectTable  = "firewalld_direct"
-	fwDirectScript = `echo host; sed -n 's/.*chain="ombu_white_list">-s .\([0-9.]*\). -j ACCEPT<.*/\1/p' /etc/firewalld/direct.xml 2>/dev/null; true`
+	fwDirectFile   = "/etc/firewalld/direct.xml"
+	fwDirectScript = `echo host; sed -n "s/.*chain=\"ombu_white_list\"[^>]*>-s '\{0,1\}\([^' ]*\)'\{0,1\} -j ACCEPT<.*/\1/p" ` + fwDirectFile + ` 2>/dev/null; true`
 )
 
 // tableRows reads every row of the tables in one SSH script: what a settings form must carry, and the

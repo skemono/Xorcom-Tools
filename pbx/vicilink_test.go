@@ -1533,6 +1533,34 @@ func TestFirewallWhitelistHostOnly(t *testing.T) {
 	}
 }
 
+// fwDirectScript reads every source of the ombu_white_list chain, whatever the attribute order or the source's form.
+func TestFwDirectScript(t *testing.T) {
+	sh, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash to run the script")
+	}
+	f := filepath.Join(t.TempDir(), "direct.xml")
+	if err := os.WriteFile(f, []byte(`<?xml version="1.0" encoding="utf-8"?>
+<direct>
+  <rule priority="0" table="filter" ipv="ipv4" chain="INPUT_direct">-j ombu_white_list</rule>
+  <rule priority="0" table="filter" ipv="ipv4" chain="ombu_white_list">-s '172.16.1.166' -j ACCEPT</rule>
+  <rule ipv="ipv4" table="filter" chain="ombu_white_list" priority="0">-s '10.0.0.0/24' -j ACCEPT</rule>
+  <rule priority="0" table="filter" ipv="ipv4" chain="ombu_white_list">-s 1.2.3.4 -j ACCEPT</rule>
+  <rule priority="0" table="filter" ipv="ipv4" chain="ombu_white_list">-s 'pbx.example' -j ACCEPT</rule>
+  <rule priority="1" table="filter" ipv="ipv4" chain="ombu_fail2ban">-s '9.9.9.9' -j DROP</rule>
+</direct>
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(sh, "-c", strings.ReplaceAll(fwDirectScript, fwDirectFile, filepath.ToSlash(f))).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.ReplaceAll(string(out), "\r", ""), "host\n172.16.1.166\n10.0.0.0/24\n1.2.3.4\npbx.example\n"; got != want {
+		t.Errorf("got %q want %q", got, want)
+	}
+}
+
 // The firewalld whitelist is guarded like a table: a host it loses on the save is named.
 func TestPortalFirewalldGuard(t *testing.T) {
 	ctx := context.Background()
