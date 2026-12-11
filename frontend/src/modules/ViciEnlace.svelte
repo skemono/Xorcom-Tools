@@ -71,7 +71,12 @@
       : preview.blocked > 0 ? 'Hay pasos bloqueados: resuélvalos antes de aplicar.'
       : preview.new === 0 ? 'No hay cambios: todo ya está así.' : '',
   )
-  const needsReload = $derived(!!result && !result.failed && !!result.steps?.some((s) => s.status === 'aplicado' && s.box === 'pbx'))
+  // Also once a link reads complete with nothing left to apply: an earlier Aplicar with a failure may have saved
+  // trunk and ring group in the portal without the reload that puts them to work (lab, folio 15).
+  const needsReload = $derived(
+    (!!result && !result.failed && !!result.steps?.some((s) => s.status === 'aplicado' && s.box === 'pbx')) ||
+      (!result && !!preview && !preview.plan.remove && preview.new === 0 && preview.blocked === 0),
+  )
 
   // The remote agent lines follow the destination's member count until the user edits them.
   function syncLines() {
