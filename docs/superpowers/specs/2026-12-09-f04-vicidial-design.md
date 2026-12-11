@@ -186,7 +186,7 @@ exten => _8888«S»X.,1,AGI(agi://127.0.0.1:4577/call_log)
  same => n,Playback(«audio»)                                   ; only when an audio is chosen
  same => n,«mark the lead SINAG»                               ; mechanism settled in lab step (section 10)
  same => n(done),Hangup()
-exten => f04cid«S»,1,Set(CALLERID(name)=Cliente ${CALLERID(num)})   ; predial handler, agent leg only
+exten => f04cid«S»,1,Set(CONNECTEDLINE(name,i)=Cliente ${CONNECTEDLINE(num)})   ; predial handler, agent leg only: PJSIP takes the From name from the connected line
  same => n,Return()
 ```
 

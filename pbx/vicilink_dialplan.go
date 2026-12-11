@@ -174,7 +174,9 @@ func CarrierDialplan(c LinkConfig) string {
 		l(agent, "n", "Hangup()")
 	}
 	if c.AgentName {
-		l("f04cid"+s, "1", "Set(CALLERID(name)=Cliente ${CALLERID(num)})")
+		// PJSIP builds the outgoing From from the callee channel's connected line, not its caller ID (lab, 969a);
+		// the agent leg's own CALLERID(name) keeps the Vici's call code, which f04na reads the lead from
+		l("f04cid"+s, "1", "Set(CONNECTEDLINE(name,i)=Cliente ${CONNECTEDLINE(num)})")
 		l("f04cid"+s, "n", "Return()")
 	}
 	if c.NoAnswer {
