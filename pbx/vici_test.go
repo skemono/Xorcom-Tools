@@ -679,4 +679,9 @@ func TestViciRights(t *testing.T) {
 	if q := viciRightsSQL("admin"); strings.Contains(q, "pass") || !strings.Contains(q, "user = 'admin'") {
 		t.Errorf("rights SQL: %s", q)
 	}
+	for _, c := range []string{"modify_campaigns", "delete_campaigns", "delete_lists", "delete_remote_agents", "ast_admin_access", "modify_carriers", "modify_dial_prefix"} {
+		if !strings.Contains(viciRightsSQL("admin"), c) {
+			t.Errorf("rights SQL lacks %s", c)
+		}
+	}
 }

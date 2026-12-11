@@ -103,7 +103,8 @@ func TestMissingViciRights(t *testing.T) {
 	good := func() map[string]string {
 		return map[string]string{"active": "Y", "user_level": "9", "vdc_agent_api_access": "1", "modify_users": "1", "delete_users": "1",
 			"modify_lists": "1", "modify_leads": "1", "modify_remoteagents": "1", "view_reports": "1",
-			"api_allowed_functions": "ALL_FUNCTIONS"}
+			"modify_campaigns": "1", "delete_campaigns": "1", "delete_lists": "1", "delete_remote_agents": "1", "ast_admin_access": "1",
+			"modify_carriers": "1", "modify_dial_prefix": "1", "api_allowed_functions": "ALL_FUNCTIONS"}
 	}
 	if m := missingViciRights(good()); len(m) != 0 {
 		t.Fatalf("good row: %v", m)
@@ -122,6 +123,14 @@ func TestMissingViciRights(t *testing.T) {
 		"leads 5":      func(r map[string]string) { r["modify_leads"] = "5" },
 		"leads 0":      func(r map[string]string) { r["modify_leads"] = "0" },
 		"functions":    func(r map[string]string) { r["api_allowed_functions"] = "add_list version" },
+		// a fresh ViciBox 13 gives 6666 these at 0; without modify_dial_prefix admin.php drops the prefix silently
+		"prefix 0":         func(r map[string]string) { r["modify_dial_prefix"] = "0" },
+		"campaigns":        func(r map[string]string) { r["modify_campaigns"] = "0" },
+		"delete campaigns": func(r map[string]string) { r["delete_campaigns"] = "0" },
+		"delete lists":     func(r map[string]string) { r["delete_lists"] = "0" },
+		"delete agents":    func(r map[string]string) { r["delete_remote_agents"] = "0" },
+		"ast admin":        func(r map[string]string) { r["ast_admin_access"] = "0" },
+		"carriers":         func(r map[string]string) { r["modify_carriers"] = "0" },
 	} {
 		r := good()
 		mod(r)

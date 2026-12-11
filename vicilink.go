@@ -150,10 +150,15 @@ func missingViciRights(row map[string]string) []string {
 	if lv, err := strconv.Atoi(strings.TrimSpace(row["user_level"])); err != nil || lv < 8 {
 		m = append(m, "nivel de usuario 8 o más")
 	}
-	for _, f := range []string{"vdc_agent_api_access", "modify_users", "delete_users", "modify_lists", "modify_remoteagents", "view_reports"} {
+	for _, f := range []string{"vdc_agent_api_access", "modify_users", "delete_users", "modify_lists", "modify_remoteagents", "view_reports",
+		"modify_campaigns", "delete_campaigns", "delete_lists", "delete_remote_agents", "ast_admin_access", "modify_carriers"} {
 		if row[f] != "1" {
 			m = append(m, f)
 		}
+	}
+	// without it admin.php saves the campaign but silently keeps the old dial prefix
+	if dp, err := strconv.Atoi(strings.TrimSpace(row["modify_dial_prefix"])); err != nil || dp < 1 {
+		m = append(m, "modify_dial_prefix")
 	}
 	if ml, err := strconv.Atoi(strings.TrimSpace(row["modify_leads"])); err != nil || ml < 1 || ml > 4 {
 		m = append(m, "modify_leads")

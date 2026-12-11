@@ -39,6 +39,7 @@ func ReadViciUserRights(ctx context.Context, v ViciProfile, sec ViciSecrets) (ma
 // viciRightsSQL names the rights columns only: never pass or pass_hash. user is validated by the caller.
 func viciRightsSQL(user string) string {
 	return "SELECT active, user_level, vdc_agent_api_access, modify_users, delete_users, modify_lists, " +
-		"modify_leads, modify_remoteagents, view_reports, IFNULL(api_allowed_functions, '') AS api_allowed_functions " +
+		"modify_leads, modify_remoteagents, view_reports, modify_campaigns, delete_campaigns, delete_lists, delete_remote_agents, " +
+		"ast_admin_access, modify_carriers, modify_dial_prefix, IFNULL(api_allowed_functions, '') AS api_allowed_functions " +
 		"FROM vicidial_users WHERE user = '" + user + "';"
 }
