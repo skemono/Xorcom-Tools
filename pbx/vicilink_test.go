@@ -162,6 +162,7 @@ func cannedLink(drop string) string {
 		{"rgprobe", "There is no existence of '8101@cos-all-local'\n"},
 		{"intrusion", "id\thost\tenabled\n1\t10.0.0.1\tyes\n2\t10.0.0.9\tno\n"},
 		{"firewall", "id\thost\tdescription\n3\t10.0.0.1\tUtilidades XORCOM F-04\n"},
+		{"fwdirect", "host\n10.0.0.5\n"},
 		{"addrs", "2: eth0    inet 10.0.0.2/24 brd 10.0.0.255 scope global eth0\n"},
 		{"route", "10.0.0.1 dev eth0 src 10.0.0.2 uid 0\n"},
 		{"firewalld", "active\n"},
@@ -208,7 +209,8 @@ func TestParseLinkPBXState(t *testing.T) {
 		t.Errorf("taken %v free %v", st.Taken, st.RingGroupFree)
 	}
 	if len(st.Intrusion) != 2 || !st.Intrusion[0].Enabled || st.Intrusion[1].Enabled ||
-		len(st.Firewall) != 1 || st.Firewall[0].Host != "10.0.0.1" || st.Firewall[0].Description != "Utilidades XORCOM F-04" {
+		len(st.Firewall) != 2 || st.Firewall[0].Host != "10.0.0.1" || st.Firewall[0].Description != "Utilidades XORCOM F-04" ||
+		st.Firewall[1].Host != "10.0.0.5" || st.Firewall[1].Description != "" {
 		t.Errorf("whitelists: %+v %+v", st.Intrusion, st.Firewall)
 	}
 	if !st.FirewallOn || st.NTPReachable != 1 || st.NTPFile != "server 10.0.0.1 iburst\n" || st.ActiveCalls != 3 || st.Peer != "OK (3 ms)" || st.PeerAddr != "10.0.0.1" {
@@ -1505,6 +1507,49 @@ func TestViciWriterGuardIgnoresViciNormalizing(t *testing.T) {
 	}
 }
 
+// CompletePBX 5 keeps the firewall whitelist in firewalld with no description (lab, 2026-12-11): the Vici IP
+// listed there reads back as installed (no "no quedó así"), and Quitar leaves it with a warning.
+func TestFirewallWhitelistHostOnly(t *testing.T) {
+	vs, ps := installed42()
+	ps.Firewall = []XWhite{{Host: "10.0.0.1", Enabled: true}}
+	c, ok := InstalledConfig(vs, ps, "42")
+	if !ok || !c.Firewall {
+		t.Fatalf("listed in firewalld reads as installed: ok %v firewall %v", ok, c.Firewall)
+	}
+	c.ViciID, c.PBXName, c.ViciName = "v1", "Patsy", "Vici"
+	if s := stepOf(mustPlan(t, vs, ps, c), LkFirewall); s.Status != CbSkip {
+		t.Errorf("an install read-back over a firewalld-only entry: %+v", s)
+	}
+	un, err := PlanUnlink(vs, ps, "42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := stepOf(un, LkFirewall); s.Kind != "" || !slices.Contains(un.Warnings, linkFirewallKept) {
+		t.Errorf("Quitar keeps a row it cannot claim: step %+v warnings %v", s, un.Warnings)
+	}
+	ps.Firewall = []XWhite{{Host: "10.0.0.1", Description: ViciCarrierDesc, Enabled: true}}
+	if un, _ := PlanUnlink(vs, ps, "42"); stepOf(un, LkFirewall).Kind == "" || slices.Contains(un.Warnings, linkFirewallKept) {
+		t.Errorf("an F-04 row (older portals) is still removed: %+v", un.Warnings)
+	}
+}
+
+// The firewalld whitelist is guarded like a table: a host it loses on the save is named.
+func TestPortalFirewalldGuard(t *testing.T) {
+	ctx := context.Background()
+	form := strings.Replace(fwForm, `value="otro">`, `value="otro"><input type="hidden" name="firewall_whitelist_id[]" value=""><input name="whitelist_host[]" value="10.0.0.8"><input name="whitelist_description[]" value="">`, 1)
+	srv, calls := recPortalReplies(t, replyJSON(t, form, ""), replyJSON(t, "", "ok"))
+	cp := sshPortal(t, srv, tablesPBX(t, func() string {
+		if len(*calls) > 1 {
+			return fwRules + fwServices + fwWhite + fwDirect + "10.0.0.7\n"
+		}
+		return fwRules + fwServices + fwWhite + fwDirect + "10.0.0.8\n"
+	}))
+	err := cp.setFirewall(ctx, "10.0.0.7", true, true)
+	if err == nil || !strings.Contains(err.Error(), fwDirectTable+": se quitó") || !strings.Contains(err.Error(), "10.0.0.8") || strings.Contains(err.Error(), "10.0.0.7") {
+		t.Fatalf("firewalld: %v", err)
+	}
+}
+
 // admin.php strips ' \ and CR from dialplan_entry, and ; and CR from account_entry: F-04's text must not need them.
 func TestCarrierTextSurvivesViciSanitizer(t *testing.T) {
 	for i, c := range variants() {
@@ -2001,6 +2046,7 @@ const (
 	fwRules    = sectionMark + "ombu_firewall_rules\nfirewall_rule_id\trule_service\trule_source\trule_action\n1\t5\t\taccept\n"
 	fwServices = sectionMark + "ombu_firewall_services\nfirewall_service_id\tservice_name\tservice_protocol\tservice_port\n5\tMySQL\ttcp\t3306\n"
 	fwWhite    = sectionMark + "ombu_firewall_whitelist\nfirewall_whitelist_id\thost\tdescription\n3\t10.0.0.5\totro\n4\t10.0.0.1\tUtilidades XORCOM F-04\n"
+	fwDirect   = sectionMark + fwDirectTable + "\nhost\n"
 )
 
 func TestPortalWhitelists(t *testing.T) {
@@ -2041,7 +2087,7 @@ func TestPortalWhitelists(t *testing.T) {
 		{"class", "intrusion_detection"}, {"method", "put"}, {"mode", "add"}, {"baseurl", srv.URL}})
 
 	fwDB := func(rules, services, white string) func() string {
-		return func() string { return fwRules + rules + fwServices + services + fwWhite + white }
+		return func() string { return fwRules + rules + fwServices + services + fwWhite + white + fwDirect }
 	}
 	srv, calls = recPortalReplies(t, replyJSON(t, fwForm, ""), replyJSON(t, "", "Configuration has been applied"))
 	cp = sshPortal(t, srv, tablesPBX(t, func() string {
@@ -2096,10 +2142,12 @@ func TestPortalWhitelistsRefuseIncompleteForm(t *testing.T) {
 		form, rows string
 		on         bool
 	}{
-		"rule":      {fwForm, fwRules + "2\t5\t10.0.0.8\tdrop\n" + fwServices + fwWhite, false},
-		"service":   {fwForm, fwRules + fwServices + "6\tSSH\ttcp\t22\n" + fwWhite, false},
-		"whitelist": {fwForm, fwRules + fwServices + fwWhite + "5\t10.0.0.2\tx\n", false},
-		"enabled":   {strings.Replace(fwForm, " checked>", ">", 1), fwRules + fwServices + fwWhite, true},
+		"rule":      {fwForm, fwRules + "2\t5\t10.0.0.8\tdrop\n" + fwServices + fwWhite + fwDirect, false},
+		"service":   {fwForm, fwRules + fwServices + "6\tSSH\ttcp\t22\n" + fwWhite + fwDirect, false},
+		"whitelist": {fwForm, fwRules + fwServices + fwWhite + "5\t10.0.0.2\tx\n" + fwDirect, false},
+		// CompletePBX 5 keeps the whitelist in firewalld only: a host there the form lacks would be deleted
+		"firewalld": {fwForm, fwRules + fwServices + fwWhite + fwDirect + "10.0.0.2\n", false},
+		"enabled":   {strings.Replace(fwForm, " checked>", ">", 1), fwRules + fwServices + fwWhite + fwDirect, true},
 	} {
 		srv, calls := recPortalReplies(t, replyJSON(t, c.form, ""), replyJSON(t, "", "x"))
 		err := sshPortal(t, srv, tablesPBX(t, func() string { return c.rows })).setFirewall(ctx, "10.0.0.7", true, c.on)
@@ -2127,9 +2175,9 @@ func TestPortalWhitelistsGuard(t *testing.T) {
 	srv, calls = recPortalReplies(t, replyJSON(t, fwForm, ""), replyJSON(t, "", "ok"))
 	cp = sshPortal(t, srv, tablesPBX(t, func() string {
 		if len(*calls) > 1 {
-			return strings.Replace(fwRules, "\taccept\n", "\tdrop\n", 1) + fwServices + fwWhite + "9\t10.0.0.7\tUtilidades XORCOM F-04\n"
+			return strings.Replace(fwRules, "\taccept\n", "\tdrop\n", 1) + fwServices + fwWhite + "9\t10.0.0.7\tUtilidades XORCOM F-04\n" + fwDirect
 		}
-		return fwRules + fwServices + fwWhite
+		return fwRules + fwServices + fwWhite + fwDirect
 	}))
 	err = cp.setFirewall(ctx, "10.0.0.7", true, true)
 	if err == nil || !strings.Contains(err.Error(), "la PBX cambió campos que F-04 no pidió: ombu_firewall_rules") || !strings.Contains(err.Error(), "drop") {
@@ -2201,7 +2249,7 @@ func TestLinkStepRunnerRoutes(t *testing.T) {
 			script = string(in)
 			return ntp, "", 0
 		case strings.Contains(string(in), "FROM `ombu_firewall_whitelist`"):
-			return fwRules + fwServices + sectionMark + "ombu_firewall_whitelist\nfirewall_whitelist_id\thost\tdescription\n3\t10.0.0.1\tUtilidades XORCOM F-04\n", "", 0
+			return fwRules + fwServices + sectionMark + "ombu_firewall_whitelist\nfirewall_whitelist_id\thost\tdescription\n3\t10.0.0.1\tUtilidades XORCOM F-04\n" + fwDirect, "", 0
 		case strings.Contains(string(in), "FROM `ombu_intrusion_whitelist`"):
 			return intrHead + "1\t10.0.0.1\tyes\n2\t10.0.0.9\tno\n", "", 0
 		}

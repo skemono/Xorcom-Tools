@@ -40,6 +40,7 @@ const (
 	linkSkipDone      = "ya estaba así"
 	linkInList        = "ya estaba en la lista"
 	linkIntrusionKept = "la IP del ViciDial se deja en la lista blanca de Intrusion Detection"
+	linkFirewallKept  = "la IP del ViciDial se deja en la lista blanca del firewall"
 	linkStopFirst     = "detenga la campaña en F-05"
 	linkXorcomClock   = "la Xorcom se queda sin fuente de hora (no tiene internet)"
 )
@@ -323,7 +324,9 @@ func InstalledConfig(vs ViciState, ps LinkPBXState, site string) (LinkConfig, bo
 	for _, w := range ps.Intrusion {
 		c.Fail2ban = c.Fail2ban || w.Host == c.ViciVoiceIP
 	}
-	c.Firewall = ps.ownFirewall(c.ViciVoiceIP) != nil
+	for _, w := range ps.Firewall { // CompletePBX 5 keeps no description: listed is all that can be read back
+		c.Firewall = c.Firewall || w.Host == c.ViciVoiceIP
+	}
 	c.NTP = strings.TrimSpace(ps.NTPFile) != ""
 	return c, true
 }
@@ -807,9 +810,17 @@ func PlanUnlink(vs ViciState, ps LinkPBXState, site string) (LinkPlan, error) {
 		add(gone(LkPBXNTP, ActRemove, "Hora desde el Vici", cur))
 		plan.Warnings = append(plan.Warnings, linkXorcomClock)
 	}
+	fwGone := false
 	for _, w := range ps.Firewall {
 		if w.Description == ViciCarrierDesc && vs.isVici(w.Host) {
 			add(gone(LkFirewall, ActRemove, "Firewall: lista blanca", w.Host))
+			fwGone = true
+			break
+		}
+	}
+	for _, w := range ps.Firewall { // a row without F-04's description may be someone else's: it stays
+		if !fwGone && (vs.isVici(w.Host) || (trunk != nil && w.Host == trunk.Host)) {
+			plan.Warnings = append(plan.Warnings, linkFirewallKept)
 			break
 		}
 	}

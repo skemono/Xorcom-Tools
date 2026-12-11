@@ -253,7 +253,14 @@ var reIntrusionRow = regexp.MustCompile(`^intrusion\[([0-9]+)\]\[(host|whitelist
 var (
 	intrusionTables = map[string]string{"ombu_intrusion_whitelist": "intrusion_whitelist_id"}
 	firewallTables  = map[string]string{"ombu_firewall_rules": "firewall_rule_id", "ombu_firewall_services": "firewall_service_id",
-		"ombu_firewall_whitelist": "firewall_whitelist_id"}
+		"ombu_firewall_whitelist": "firewall_whitelist_id", fwDirectTable: ""}
+)
+
+// CompletePBX 5 keeps the firewall whitelist in firewalld's direct rules, host only, and leaves
+// ombu_firewall_whitelist empty (lab, 2026-12-11). fwDirectTable reads those hosts like a one-column table.
+const (
+	fwDirectTable  = "firewalld_direct"
+	fwDirectScript = `echo host; sed -n 's/.*chain="ombu_white_list">-s .\([0-9.]*\). -j ACCEPT<.*/\1/p' /etc/firewalld/direct.xml 2>/dev/null; true`
 )
 
 // tableRows reads every row of the tables in one SSH script: what a settings form must carry, and the
@@ -262,6 +269,10 @@ func tableRows(ctx context.Context, p Profile, sec Secrets, tables map[string]st
 	names := slices.Sorted(maps.Keys(tables))
 	var b strings.Builder
 	for _, t := range names {
+		if t == fwDirectTable {
+			shSection(&b, t, fwDirectScript)
+			continue
+		}
 		sqlSection(&b, t, "SELECT * FROM `"+t+"`;")
 	}
 	out, err := SSHExec(ctx, p, sec.SSH, sec.SSHKey, "bash -s", strings.NewReader(b.String()))
@@ -479,6 +490,11 @@ func (cp *PortalSession) setFirewall(ctx context.Context, ip string, add, on boo
 			return errIncompleteForm
 		}
 	}
+	for _, r := range db[fwDirectTable] {
+		if !sliceHas(hosts, r["host"]) {
+			return errIncompleteForm
+		}
+	}
 	if add {
 		f = append(f, [2]string{"firewall_whitelist_id[]", ""}, [2]string{"whitelist_host[]", ip}, [2]string{"whitelist_description[]", ViciCarrierDesc})
 	} else {
@@ -487,7 +503,7 @@ func (cp *PortalSession) setFirewall(ctx context.Context, ip string, add, on boo
 		})
 	}
 	return cp.guardTables(ctx, firewallTables, db, "el firewall", func(t string, r map[string]string) bool {
-		return t == "ombu_firewall_whitelist" && r["host"] == ip && r["description"] == ViciCarrierDesc
+		return r["host"] == ip && (t == fwDirectTable || t == "ombu_firewall_whitelist" && r["description"] == ViciCarrierDesc)
 	}, func() error { return cp.saveSettings(ctx, f, "firewall") })
 }
 

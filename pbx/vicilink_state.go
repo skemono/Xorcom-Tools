@@ -109,6 +109,7 @@ func linkStateScript(a LinkAsk) string {
 	}
 	q("intrusion", "SELECT intrusion_whitelist_id AS id, host, whitelist_enabled AS enabled FROM ombu_intrusion_whitelist;")
 	q("firewall", "SELECT firewall_whitelist_id AS id, host, IFNULL(description, '') AS description FROM ombu_firewall_whitelist;")
+	shSection(&b, "fwdirect", fwDirectScript)
 	netSections(&b, a.ViciVoiceIP)
 	// inactive is an answer (rc 3), and so is a missing systemctl (127); any other failure is an error
 	shSection(&b, "firewalld", `o=$(systemctl is-active firewalld 2>/dev/null); rc=$?
@@ -139,7 +140,7 @@ func parseLinkPBXState(out string, ask LinkAsk) (LinkPBXState, error) {
 		return LinkPBXState{}, err
 	}
 	if err := needSections(sec, "de la PBX (¿es una CompletePBX 5?)", "modules", "trunks", "ringgroups", "rgmembers", "queues", "extensions",
-		"classes", "taken", "rgprobe", "intrusion", "firewall", "addrs", "route", "firewalld", "ntp", "ntpfile", "calls", "peer"); err != nil {
+		"classes", "taken", "rgprobe", "intrusion", "firewall", "fwdirect", "addrs", "route", "firewalld", "ntp", "ntpfile", "calls", "peer"); err != nil {
 		return LinkPBXState{}, err
 	}
 	st := LinkPBXState{Taken: map[string]bool{}}
@@ -177,6 +178,9 @@ func parseLinkPBXState(out string, ask LinkAsk) (LinkPBXState, error) {
 	}
 	for _, r := range parseBatch(sec["firewall"]) {
 		st.Firewall = append(st.Firewall, XWhite{ID: atoiS(r["id"]), Host: r["host"], Description: r["description"], Enabled: true})
+	}
+	for _, r := range parseBatch(sec["fwdirect"]) { // host only: whose row it is cannot be told
+		st.Firewall = append(st.Firewall, XWhite{Host: r["host"], Enabled: true})
 	}
 	st.FirewallOn = strings.TrimSpace(sec["firewalld"]) == "active"
 	for _, line := range strings.Split(sec["ntp"], "\n") {
