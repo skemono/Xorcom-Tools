@@ -152,7 +152,7 @@ func TestListTargetSite(t *testing.T) {
 	var sql string
 	addr, fp := fakeSSH(t, func(_ string, in []byte) (string, string, int) {
 		sql = string(in)
-		return "carrier_id\tcarrier_name\tcarrier_description\thost\nf04x42\tXCOM42\tUtilidades XORCOM F-04\thost=10.0.0.2\r\n", "", 0
+		return "carrier_id\tcarrier_name\tcarrier_description\thost\nf04x42\tXCOM42\tUtilidades XORCOM F-04\tremote_hosts=10.0.0.2\r\n", "", 0
 	})
 	p := sshProfile(t, addr, fp)
 	v := ViciProfile{Host: p.Host, SSH: p.SSH}

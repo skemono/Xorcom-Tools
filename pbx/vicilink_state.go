@@ -118,7 +118,7 @@ if [ $rc -eq 127 ]; then echo inactive; elif [ $rc -eq 0 ] || [ $rc -eq 3 ]; the
 	shSection(&b, "ntpfile", "cat "+xorcomChronyFile+" 2>/dev/null; true")
 	// no parsable count = no answer: 0 calls must never mean "unknown"
 	shSection(&b, "calls", `if o=$(asterisk -rx "core show channels count" 2>/dev/null) && echo "$o" | grep -q 'active call'; then echo "$o"; else echo '`+sectionMark+`error calls'; fi`)
-	peerSection(&b, siteName("vicidial", a.Site))
+	peerSection(&b, "sip show peer", siteName("vicidial", a.Site))
 	return b.String()
 }
 

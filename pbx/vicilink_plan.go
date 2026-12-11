@@ -737,6 +737,9 @@ func PlanLink(vs ViciState, ps LinkPBXState, c LinkConfig) (LinkPlan, error) {
 	if !vs.isVici(c.ViciVoiceIP) {
 		return LinkPlan{}, fmt.Errorf("la IP de voz %s no es del ViciDial", c.ViciVoiceIP)
 	}
+	if !vs.PJSIP5060 {
+		return LinkPlan{}, errors.New("el ViciDial no atiende PJSIP en el puerto 5060: esta versión necesita ViciBox 13 con PJSIP")
+	}
 	if cr := f04Carrier(vs, c.Site); cr != nil && cr.Host != c.PBXVoiceIP {
 		return LinkPlan{}, errOtherPBX(c.Site, cr.Host)
 	}
@@ -940,12 +943,13 @@ func VerifyLink(plan LinkPlan, steps []LinkStep, vs ViciState, ps LinkPBXState) 
 	return out
 }
 
-// PeerSteps stamps the two `sip show peer` read-backs: each must be OK and show the other box's own voice IP.
+// PeerSteps stamps the two peer read-backs (PJSIP on the Vici, chan_sip on the PBX): each must be up and show
+// the other box's own voice IP.
 func PeerSteps(vs ViciState, ps LinkPBXState, c LinkConfig) []LinkStep {
 	one := func(box, label, peer, status, addr, want, seer, seen string) LinkStep {
 		s := LinkStep{Kind: LkPeer, Box: box, Action: ActCreate, Label: label, After: status, Status: CbApplied}
 		switch {
-		case !strings.HasPrefix(status, "OK"):
+		case !strings.HasPrefix(status, "OK") && status != "Avail":
 			s.Status, s.Error = CbFailed, fmt.Sprintf("el peer %s responde «%s»", peer, or(status, "sin respuesta"))
 		case addr != want:
 			s.Status, s.Error = CbFailed, fmt.Sprintf("%s ve %s desde %s: hay NAT de por medio, no soportado en esta versión", seer, seen, or(addr, "una dirección desconocida"))

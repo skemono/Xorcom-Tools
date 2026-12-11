@@ -380,7 +380,7 @@ func cannedVici(drop string) string {
 	secs := []struct{ name, body string }{
 		{"server", "server_ip\n10.0.0.1\n"},
 		{"carriers", "carrier_id\tcarrier_name\tcarrier_description\tactive\tdialplan_entry\thost\n" +
-			"f04x42\tXorcom 42\tUtilidades XORCOM F-04\tY\t" + dial + "\thost=10.0.0.2\n" +
+			"f04x42\tXorcom 42\tUtilidades XORCOM F-04\tY\t" + dial + "\tremote_hosts=10.0.0.2\n" +
 			"other\tOtro\t\tN\t\t\n"},
 		{"account", "carrier_id\taccount_entry\nf04x42\t" + acct + "\n"},
 		{"campaigns", "campaign_id\tcampaign_name\tactive\tdial_prefix\tlocal_call_time\tcampaign_recording\tdial_statuses\tdial_method\tdial_timeout\tomit_phone_code\n" +
@@ -401,7 +401,11 @@ func cannedVici(drop string) string {
 			`  <rule family="ipv4"><source address="10.0.0.5"/><service name="ntp"/><accept/></rule>` + "\n"}, // a hand-made rule is not F-04's
 		{"probe 9425555", "[ Context 'default' created by 'pbx_config' ]\n  '_942X.' =>           1. AGI(agi://127.0.0.1:4577/call_log)\n                       2. Hangup()\n"},
 		{"probe 7000", "There is no existence of '7000@default'\n"},
-		{"peer", "  Name       : xorcom42\n  Addr->IP     : 10.0.0.2:5060\n  Status       : OK (2 ms)\n"},
+		{"peer", "\n      Aor:  <Aor..............................................>  <MaxContact>\n    Contact:  <Aor/ContactUri............................> <Hash....> <Status> <RTT(ms)..>\n" +
+			"==========================================================================================\n\n      Aor:  xorcom42                                             0\n" +
+			"    Contact:  xorcom42/sip:10.0.0.2                            2b7e8b0b3f Avail         1.857\n\n ParameterName : ParameterValue\n"},
+		{"transports", "Transport:  <TransportId........>  <Type>  <cos>  <tos>  <BindAddress....................>\n" +
+			"Transport:  transport-udp             udp      0     96  0.0.0.0:5060\nTransport:  transport-wss             wss      0      0  0.0.0.0:5060\n"},
 	}
 	var b strings.Builder
 	for _, s := range secs {
@@ -456,8 +460,15 @@ func TestParseViciState(t *testing.T) {
 	if !reflect.DeepEqual(st.Probes["9425555"], []string{"_942X."}) || len(st.Probes["7000"]) != 0 || len(st.Probes) != 2 {
 		t.Errorf("probes: %v", st.Probes)
 	}
-	if st.Peer != "OK (2 ms)" || st.PeerAddr != "10.0.0.2" {
-		t.Errorf("peer %q %q", st.Peer, st.PeerAddr)
+	if st.Peer != "Avail" || st.PeerAddr != "10.0.0.2" || !st.PJSIP5060 {
+		t.Errorf("peer %q %q, PJSIP on 5060 %v", st.Peer, st.PeerAddr, st.PJSIP5060)
+	}
+	// chan_sip on 5060 (ViciBox 12, or 13 set to chan_sip): PJSIP is elsewhere or absent
+	for _, tr := range []string{"Transport:  transport-udp             udp      0     96  0.0.0.0:5061\n", "No objects found.\n", ""} {
+		in := strings.Replace(cannedVici(""), "Transport:  transport-udp             udp      0     96  0.0.0.0:5060\n", tr, 1)
+		if st, err := parseViciState(in, []string{"9425555", "7000"}); err != nil || st.PJSIP5060 {
+			t.Errorf("transports %q: PJSIP on 5060 %v, %v", tr, st.PJSIP5060, err)
+		}
 	}
 }
 
@@ -476,8 +487,8 @@ func TestReadViciStateOneSession(t *testing.T) {
 	if len(cmds) != 1 || cmds[0] != "bash -s" || st.ServerIP != "10.0.0.1" {
 		t.Fatalf("one SSH session running the script from stdin, got %q", cmds)
 	}
-	for _, s := range []string{"ip route get 10.0.0.2", `dialplan show 9425555@default`, `dialplan show 7000@default`, `sip show peer xorcom42`,
-		"timeout 5 firewall-cmd --state", "REGEXP_SUBSTR(account_entry, '(?m)^host=.*$')", "<<'SQL'", "sounds_web_directory",
+	for _, s := range []string{"ip route get 10.0.0.2", `dialplan show 9425555@default`, `dialplan show 7000@default`, `pjsip show aor xorcom42`, `pjsip show transports`,
+		"timeout 5 firewall-cmd --state", "REGEXP_SUBSTR(account_entry, '(?m)^remote_hosts=.*$')", "<<'SQL'", "sounds_web_directory",
 		"grep -F 'utilidades-xorcom f04-' /etc/firewalld/zones/public.xml"} {
 		if !strings.Contains(script, s) {
 			t.Errorf("script lacks %q", s)
@@ -513,7 +524,7 @@ func TestReadViciStateRejectsBadAsk(t *testing.T) {
 }
 
 func TestParseViciStateErrors(t *testing.T) {
-	for _, drop := range []string{"carriers", "server", "peer", "sounds", "probe 7000"} {
+	for _, drop := range []string{"carriers", "server", "peer", "transports", "sounds", "probe 7000"} {
 		if _, err := parseViciState(cannedVici(drop), []string{"9425555", "7000"}); err == nil {
 			t.Errorf("missing %q must be an error", drop)
 		}
@@ -550,7 +561,7 @@ func TestViciStateFailsLoudly(t *testing.T) {
 		}
 	}
 	// CRLF in a foreign account_entry and sound names with spaces
-	crlf := strings.Replace(cannedVici(""), "\thost=10.0.0.2\n", "\thost=10.0.0.2\r\n", 1)
+	crlf := strings.Replace(cannedVici(""), "\tremote_hosts=10.0.0.2\n", "\tremote_hosts=10.0.0.2\r\n", 1)
 	crlf = strings.Replace(crlf, "hola.wav\n", "mi saludo.wav\n", 1)
 	st, err := parseViciState(crlf, []string{"9425555", "7000"})
 	if err != nil || st.Carriers[0].Host != "10.0.0.2" || !reflect.DeepEqual(st.Sounds, []string{"Hola", "adios", "hola", "mi saludo"}) {

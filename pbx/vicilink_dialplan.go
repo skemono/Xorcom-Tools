@@ -118,10 +118,19 @@ func (c LinkConfig) Validate() error {
 	return nil
 }
 
-// CarrierAccount renders the SIP account entry (sip_custom) of the Vici carrier. c must be valid.
+// carrierHostKey starts the account line that names the PBX; the Vici's SQL reads only that line.
+// carrierProtocol is the carrier's protocol in admin.php: PJSIP on 5060 is ViciBox 13's default stack.
+const (
+	carrierHostKey  = "remote_hosts="
+	carrierProtocol = "PJSIP_WIZ"
+)
+
+// CarrierAccount renders the account entry of the Vici carrier, a PJSIP_WIZ one: remote_hosts gives the
+// endpoint a static contact (port 5060) and an identify, so the PBX's calls match it by IP, with no auth
+// either way. c must be valid.
 func CarrierAccount(c LinkConfig) string {
-	return "[xorcom" + c.Site + "]\ndisallow=all\nallow=ulaw\ntype=friend\nhost=" + c.PBXVoiceIP +
-		"\nport=5060\ninsecure=port,invite\nqualify=yes\nnat=no\ndirectmedia=no\ndtmfmode=rfc2833\ncontext=trunkinbound\n"
+	return "[xorcom" + c.Site + "]\ntype=wizard\n" + carrierHostKey + c.PBXVoiceIP + "\nendpoint/context=trunkinbound\n" +
+		"endpoint/disallow=all\nendpoint/allow=ulaw\nendpoint/direct_media=no\nendpoint/dtmf_mode=rfc4733\naor/qualify_frequency=60\n"
 }
 
 // CarrierDialplan renders the dialplan entry of the Vici carrier: the customer leg, the agent leg and the
@@ -133,7 +142,7 @@ func CarrierDialplan(c LinkConfig) string {
 	l := func(ext, step, app string) { fmt.Fprintf(&b, "exten => %s,%s,%s\n", ext, step, app) }
 	cust, agent := "_9"+s+"X.", "_8888"+s+"X."
 	l(cust, "1", agi)
-	l(cust, "n", "Dial(SIP/xorcom"+s+"/"+c.Prefix+"${EXTEN:3},"+rt+",tTo)")
+	l(cust, "n", "Dial(PJSIP/"+c.Prefix+"${EXTEN:3}@xorcom"+s+","+rt+",tTo)")
 	l(cust, "n", "Hangup()")
 	l(agent, "1", agi)
 	if c.NoAnswer {
@@ -143,7 +152,7 @@ func CarrierDialplan(c LinkConfig) string {
 	if c.AgentName {
 		opts = "tTob(${CONTEXT}^f04cid" + s + "^1)"
 	}
-	l(agent, "n", "Dial(SIP/xorcom"+s+"/${EXTEN:6},"+rt+","+opts+")")
+	l(agent, "n", "Dial(PJSIP/${EXTEN:6}@xorcom"+s+","+rt+","+opts+")")
 	if c.Audio != "" {
 		l(agent, "n", `GotoIf($["${DIALSTATUS}"="ANSWER"]?done)`)
 		l(agent, "n", "Playback("+c.Audio+")")
@@ -166,9 +175,9 @@ func CarrierDialplan(c LinkConfig) string {
 
 var (
 	reAccSite  = regexp.MustCompile(`(?m)^\[xorcom([0-9]{2})\]$`)
-	reAccHost  = regexp.MustCompile(`(?m)^host=(.+)$`)
+	reAccHost  = regexp.MustCompile(`(?m)^` + carrierHostKey + `(.+)$`)
 	reAgentDia = regexp.MustCompile(`(?m)^exten => _8888[0-9]{2}X\.,n,Dial\(.*,([0-9]+),tTo`)
-	reCustDial = regexp.MustCompile(`(?m)^exten => _9[0-9]{2}X\.,n,Dial\(SIP/xorcom[0-9]{2}/([0-9]*)\$\{EXTEN:3\},`)
+	reCustDial = regexp.MustCompile(`(?m)^exten => _9[0-9]{2}X\.,n,Dial\(PJSIP/([0-9]*)\$\{EXTEN:3\}@xorcom[0-9]{2},`)
 	reAudioPl  = regexp.MustCompile(`(?m)^exten => _8888[0-9]{2}X\.,n,Playback\((.+)\)$`)
 )
 

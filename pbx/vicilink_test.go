@@ -67,11 +67,11 @@ func TestCarrierDialplanVariants(t *testing.T) {
 	}
 	c = carrierCfg()
 	c.Prefix = ""
-	if d := CarrierDialplan(c); !strings.Contains(d, "exten => _942X.,1,") || !strings.Contains(d, "Dial(SIP/xorcom42/${EXTEN:3},25,tTo)") {
+	if d := CarrierDialplan(c); !strings.Contains(d, "exten => _942X.,1,") || !strings.Contains(d, "Dial(PJSIP/${EXTEN:3}@xorcom42,25,tTo)") {
 		t.Errorf("Prefix empty: %s", d)
 	}
 	c.Prefix = "0"
-	if d := CarrierDialplan(c); !strings.Contains(d, "exten => _942X.,1,") || !strings.Contains(d, "Dial(SIP/xorcom42/0${EXTEN:3},25,tTo)") {
+	if d := CarrierDialplan(c); !strings.Contains(d, "exten => _942X.,1,") || !strings.Contains(d, "Dial(PJSIP/0${EXTEN:3}@xorcom42,25,tTo)") {
 		t.Errorf("Prefix 0: %s", d)
 	}
 }
@@ -320,7 +320,7 @@ func TestLinkStateFailsLoudly(t *testing.T) {
 // ---- planner (Task 6) ----
 
 func viciEmpty() ViciState {
-	return ViciState{ServerIP: "10.0.0.1", Addrs: []string{"10.0.0.1"}, LiveCalls: map[string]int{}, NTPFiles: map[string]string{}, Probes: map[string][]string{}}
+	return ViciState{ServerIP: "10.0.0.1", Addrs: []string{"10.0.0.1"}, LiveCalls: map[string]int{}, NTPFiles: map[string]string{}, Probes: map[string][]string{}, PJSIP5060: true}
 }
 
 func pbxEmpty() LinkPBXState {
@@ -757,20 +757,31 @@ func TestVerifyLink(t *testing.T) {
 	}
 }
 
+// The Xorcom's trunk sends to 5060: a Vici with chan_sip there is refused before anything is written.
+func TestPlanLinkNeedsPJSIP(t *testing.T) {
+	vs := viciEmpty()
+	vs.PJSIP5060 = false
+	if _, err := PlanLink(vs, pbxEmpty(), cfg42()); err == nil || err.Error() != "el ViciDial no atiende PJSIP en el puerto 5060: esta versión necesita ViciBox 13 con PJSIP" {
+		t.Errorf("got %v", err)
+	}
+}
+
 func TestPeerSteps(t *testing.T) {
 	vs, ps := installed42()
-	vs.Peer, vs.PeerAddr, ps.Peer, ps.PeerAddr = "OK (2 ms)", "10.0.0.2", "OK (3 ms)", "10.0.0.1"
+	vs.Peer, vs.PeerAddr, ps.Peer, ps.PeerAddr = "Avail", "10.0.0.2", "OK (3 ms)", "10.0.0.1"
 	c := cfg42()
 	for _, s := range PeerSteps(vs, ps, c) {
 		if s.Status != CbApplied {
 			t.Errorf("%+v", s)
 		}
 	}
-	vs.Peer = "UNREACHABLE"
-	if s := PeerSteps(vs, ps, c)[0]; s.Status != CbFailed || !strings.Contains(s.Error, "UNREACHABLE") {
-		t.Errorf("%+v", s)
+	for _, st := range []string{"Unavail", "NonQual", "Unknown", ""} {
+		vs.Peer = st
+		if s := PeerSteps(vs, ps, c)[0]; s.Status != CbFailed || !strings.Contains(s.Error, "el peer xorcom42 responde «"+or(st, "sin respuesta")+"»") {
+			t.Errorf("%q: %+v", st, s)
+		}
 	}
-	vs.Peer, vs.PeerAddr = "OK (2 ms)", "10.0.0.77"
+	vs.Peer, vs.PeerAddr = "Avail", "10.0.0.77"
 	if s := PeerSteps(vs, ps, c)[0]; s.Status != CbFailed || s.Error != "el Vici ve a la PBX desde 10.0.0.77: hay NAT de por medio, no soportado en esta versión" {
 		t.Errorf("%+v", s)
 	}

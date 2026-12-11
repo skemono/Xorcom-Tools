@@ -209,14 +209,14 @@ func ReadListSummary(ctx context.Context, v ViciProfile, sec ViciSecrets, site s
 // state read: F-05 must work (Stop above all) even when an unrelated part of the server does not answer.
 func LinkedSiteOf(ctx context.Context, v ViciProfile, sec ViciSecrets, pbxVoiceIP string) (string, bool, error) {
 	rows, err := ViciMySQL(ctx, v, sec, "SELECT carrier_id, carrier_name, IFNULL(carrier_description, '') AS carrier_description, "+
-		"IFNULL(REGEXP_SUBSTR(account_entry, '(?m)^host=.*$'), '') AS host FROM vicidial_server_carriers WHERE carrier_description = '"+ViciCarrierDesc+"';")
+		"IFNULL(REGEXP_SUBSTR(account_entry, '(?m)^"+carrierHostKey+".*$'), '') AS host FROM vicidial_server_carriers WHERE carrier_description = '"+ViciCarrierDesc+"';")
 	if err != nil {
 		return "", false, err
 	}
 	var vs ViciState
 	for _, r := range rows {
 		vs.Carriers = append(vs.Carriers, ViciCarrier{ID: r["carrier_id"], Name: r["carrier_name"], Description: r["carrier_description"],
-			Host: strings.TrimRight(strings.TrimPrefix(r["host"], "host="), "\r")})
+			Host: strings.TrimRight(strings.TrimPrefix(r["host"], carrierHostKey), "\r")})
 	}
 	site, ok := LinkedSite(vs, pbxVoiceIP)
 	return site, ok, nil

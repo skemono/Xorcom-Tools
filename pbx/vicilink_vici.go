@@ -68,13 +68,13 @@ func (w *ViciWriter) Step(ctx context.Context, plan LinkPlan, s LinkStep) error 
 			}
 			if err := w.post(ctx, []kv{{"ADD", "241111111111"}, {"carrier_id", camp}, {"carrier_name", camp}, {"carrier_description", ViciCarrierDesc},
 				{"user_group", "---ALL---"}, {"registration_string", ""}, {"template_id", "--NONE--"}, {"account_entry", plan.Account},
-				{"protocol", "SIP"}, {"globals_string", ""}, {"dialplan_entry", plan.Dialplan}, {"server_ip", ip}, {"submit", "SUBMIT"}}, "CARRIER ADDED"); err != nil {
+				{"protocol", carrierProtocol}, {"globals_string", ""}, {"dialplan_entry", plan.Dialplan}, {"server_ip", ip}, {"submit", "SUBMIT"}}, "CARRIER ADDED"); err != nil {
 				return err
 			}
 			// the add form has no `active`: the carrier is born inactive
 			return w.modifyCarrier(ctx, camp, []kv{{"active", "Y"}})
 		default:
-			return w.modifyCarrier(ctx, camp, []kv{{"account_entry", plan.Account}, {"dialplan_entry", plan.Dialplan}, {"active", "Y"}})
+			return w.modifyCarrier(ctx, camp, []kv{{"account_entry", plan.Account}, {"protocol", carrierProtocol}, {"dialplan_entry", plan.Dialplan}, {"active", "Y"}})
 		}
 
 	case LkCampaign:

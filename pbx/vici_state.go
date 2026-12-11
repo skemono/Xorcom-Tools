@@ -95,9 +95,10 @@ type ViciState struct {
 	NTPFiles     map[string]string   `json:"ntpFiles"` // "f04-42.conf" -> content
 	NTPRules     map[string]string   `json:"ntpRules"` // site -> PBX address of F-04's tagged public.xml rule
 	FirewalldUp  bool                `json:"firewalldUp"`
-	Probes       map[string][]string `json:"probes"`   // number -> matching patterns in default
-	Peer         string              `json:"peer"`     // `sip show peer xorcom<Site>`: Status ("OK (2 ms)", "UNREACHABLE", "")
-	PeerAddr     string              `json:"peerAddr"` // the Addr->IP host, without the port
+	Probes       map[string][]string `json:"probes"`    // number -> matching patterns in default
+	Peer         string              `json:"peer"`      // `pjsip show aor xorcom<Site>`: the contact's status ("Avail", "Unavail", "")
+	PeerAddr     string              `json:"peerAddr"`  // the contact's host, without the port
+	PJSIP5060    bool                `json:"pjsip5060"` // a UDP PJSIP transport on 5060, where the PBX's trunk sends
 }
 
 var reSiteCode = regexp.MustCompile(`^[0-9]{2}$`)
@@ -135,12 +136,13 @@ func netSections(b *strings.Builder, other string) {
 	}
 }
 
-func peerSection(b *strings.Builder, name string) {
+// peerSection reads one peer: show is "sip show peer" (the PBX) or "pjsip show aor" (the Vici).
+func peerSection(b *strings.Builder, show, name string) {
 	if name == "" {
 		shSection(b, "peer", "true")
 		return
 	}
-	shSection(b, "peer", `asterisk -rx "sip show peer `+name+`" 2>/dev/null; true`)
+	shSection(b, "peer", `asterisk -rx "`+show+` `+name+`" 2>/dev/null; true`)
 }
 
 const viciChronyDir = "/etc/chrony.d"
@@ -151,7 +153,7 @@ func viciStateScript(a ViciAsk) string {
 	q("server", "SELECT server_ip FROM servers;")
 	// account_entry: only its host line for every carrier; the whole entry for the F-04 ones alone
 	q("carriers", "SELECT carrier_id, carrier_name, IFNULL(carrier_description, '') AS carrier_description, active, "+
-		"IFNULL(dialplan_entry, '') AS dialplan_entry, IFNULL(REGEXP_SUBSTR(account_entry, '(?m)^host=.*$'), '') AS host FROM vicidial_server_carriers;")
+		"IFNULL(dialplan_entry, '') AS dialplan_entry, IFNULL(REGEXP_SUBSTR(account_entry, '(?m)^"+carrierHostKey+".*$'), '') AS host FROM vicidial_server_carriers;")
 	q("account", "SELECT carrier_id, account_entry FROM vicidial_server_carriers WHERE carrier_description = '"+ViciCarrierDesc+"';")
 	q("campaigns", "SELECT campaign_id, campaign_name, active, IFNULL(dial_prefix, '') AS dial_prefix, IFNULL(local_call_time, '') AS local_call_time, "+
 		"IFNULL(campaign_recording, '') AS campaign_recording, IFNULL(dial_statuses, '') AS dial_statuses, IFNULL(dial_method, '') AS dial_method, "+
@@ -181,7 +183,8 @@ if [ $rc -eq 127 ]; then echo "not running"; elif [ $rc -eq 124 ]; then echo "no
 	for _, n := range a.Probes {
 		shSection(&b, "probe "+n, `asterisk -rx "dialplan show `+n+`@default"`)
 	}
-	peerSection(&b, siteName("xorcom", a.Site))
+	peerSection(&b, "pjsip show aor", siteName("xorcom", a.Site))
+	shSection(&b, "transports", `asterisk -rx "pjsip show transports" 2>/dev/null; true`)
 	return b.String()
 }
 
@@ -205,12 +208,15 @@ func ReadViciState(ctx context.Context, v ViciProfile, sec ViciSecrets, ask Vici
 }
 
 var (
-	reInet    = regexp.MustCompile(`\binet ([0-9.]+)/`)
-	reSrc     = regexp.MustCompile(`\bsrc ([0-9.]+)`)
-	rePeerSt  = regexp.MustCompile(`(?m)^\s*Status\s*:\s*(.*?)\s*$`)
-	rePeerIP  = regexp.MustCompile(`(?m)^\s*Addr->IP\s*:\s*([0-9.]+):`)
-	reNTPRule = regexp.MustCompile(`<source address="([0-9.]+)"/>.*<service name="ntp"/>.*<!-- utilidades-xorcom f04-([0-9]{2}) -->`)
-	reDialPat = regexp.MustCompile(`(?m)^\s*'([^']+)'\s*=>`)
+	reInet   = regexp.MustCompile(`\binet ([0-9.]+)/`)
+	reSrc    = regexp.MustCompile(`\bsrc ([0-9.]+)`)
+	rePeerSt = regexp.MustCompile(`(?m)^\s*Status\s*:\s*(.*?)\s*$`)
+	rePeerIP = regexp.MustCompile(`(?m)^\s*Addr->IP\s*:\s*([0-9.]+):`)
+	// "    Contact:  xorcom42/sip:10.0.0.2   2b7e8b0b3f Avail   1.857": host, then status after the hash
+	rePJContact = regexp.MustCompile(`(?m)^\s*Contact:\s+\S+/sip:([0-9.]+)\S*\s+\S+\s+(\S+)`)
+	rePJ5060    = regexp.MustCompile(`(?m)^\s*Transport:\s+\S+\s+udp\s+\S+\s+\S+\s+\S+:5060\s*$`)
+	reNTPRule   = regexp.MustCompile(`<source address="([0-9.]+)"/>.*<service name="ntp"/>.*<!-- utilidades-xorcom f04-([0-9]{2}) -->`)
+	reDialPat   = regexp.MustCompile(`(?m)^\s*'([^']+)'\s*=>`)
 )
 
 func atoiS(s string) int { n, _ := strconv.Atoi(strings.TrimSpace(s)); return n }
@@ -248,7 +254,7 @@ func parseViciState(out string, probes []string) (ViciState, error) {
 		return ViciState{}, err
 	}
 	need := []string{"server", "carriers", "account", "campaigns", "lists", "users", "agents", "campstatuses", "recycles", "calltimes",
-		"sounds", "live", "addrs", "route", "firewall", "ntpfiles", "ntprules", "peer"}
+		"sounds", "live", "addrs", "route", "firewall", "ntpfiles", "ntprules", "peer", "transports"}
 	for _, n := range probes {
 		need = append(need, "probe "+n)
 	}
@@ -271,7 +277,7 @@ func parseViciState(out string, probes []string) (ViciState, error) {
 	}
 	for _, r := range parseBatch(sec["carriers"]) {
 		st.Carriers = append(st.Carriers, ViciCarrier{ID: r["carrier_id"], Name: r["carrier_name"], Description: r["carrier_description"],
-			Host: strings.TrimRight(strings.TrimPrefix(r["host"], "host="), "\r"), Account: accounts[r["carrier_id"]], Dialplan: r["dialplan_entry"], Active: isYes(r["active"])})
+			Host: strings.TrimRight(strings.TrimPrefix(r["host"], carrierHostKey), "\r"), Account: accounts[r["carrier_id"]], Dialplan: r["dialplan_entry"], Active: isYes(r["active"])})
 	}
 	for _, r := range parseBatch(sec["campaigns"]) {
 		st.Campaigns = append(st.Campaigns, ViciCampaign{ID: r["campaign_id"], Name: r["campaign_name"], DialPrefix: r["dial_prefix"],
@@ -331,6 +337,9 @@ func parseViciState(out string, probes []string) (ViciState, error) {
 	for _, n := range probes {
 		st.Probes[n] = allMatches(reDialPat, sec["probe "+n])
 	}
-	st.Peer, st.PeerAddr = firstMatch(rePeerSt, sec["peer"]), firstMatch(rePeerIP, sec["peer"])
+	if m := rePJContact.FindStringSubmatch(sec["peer"]); m != nil {
+		st.PeerAddr, st.Peer = m[1], m[2]
+	}
+	st.PJSIP5060 = rePJ5060.MatchString(sec["transports"])
 	return st, nil
 }
