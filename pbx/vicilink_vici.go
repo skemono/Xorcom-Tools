@@ -97,7 +97,7 @@ func (w *ViciWriter) Step(ctx context.Context, plan LinkPlan, s LinkStep) error 
 				return err
 			}
 		}
-		return w.modifyCampaign(ctx, c)
+		return w.modifyCampaign(ctx, c, act == ActCreate)
 
 	case LkCampStatus:
 		del := [][2]string{{"ADD", "42"}, {"campaign_id", camp}, {"status", statusSINAG}, {"stage", "delete"}}
@@ -347,7 +347,7 @@ func (w *ViciWriter) modifyCarrier(ctx context.Context, camp string, set []kv) e
 
 // modifyCampaign sets F-04's values on the campaign (a new one has the Vici defaults) and drops dial
 // statuses beyond NEW, which the plan does not want.
-func (w *ViciWriter) modifyCampaign(ctx context.Context, c LinkConfig) error {
+func (w *ViciWriter) modifyCampaign(ctx context.Context, c LinkConfig, created bool) error {
 	camp := campID(c.Site)
 	where := "campaign_id='" + camp + "'"
 	cur, err := w.row(ctx, "vicidial_campaigns", where)
@@ -394,10 +394,13 @@ func (w *ViciWriter) modifyCampaign(ctx context.Context, c LinkConfig) error {
 	if c.Record {
 		rec = "ALLCALLS"
 	}
+	set := []kv{{"dial_method", "RATIO"}, {"dial_prefix", "9" + c.Site}, {"omit_phone_code", "Y"},
+		{"local_call_time", c.CallTime}, {"dial_timeout", strconv.Itoa(c.RingTime)}, {"campaign_recording", rec}}
+	if created { // the dial level is tuned in the Vici web afterwards: only a new campaign gets 1
+		set = append(set, kv{"auto_dial_level", "1"})
+	}
 	return w.modify(ctx, "vicidial_campaigns", where, [][2]string{{"ADD", "31"}, {"campaign_id", camp}},
-		formIs(kv{"ADD", "41"}, kv{"campaign_name", ""}),
-		[]kv{{"dial_method", "RATIO"}, {"auto_dial_level", "1"}, {"dial_prefix", "9" + c.Site}, {"omit_phone_code", "Y"},
-			{"local_call_time", c.CallTime}, {"dial_timeout", strconv.Itoa(c.RingTime)}, {"campaign_recording", rec}},
+		formIs(kv{"ADD", "41"}, kv{"campaign_name", ""}), set,
 		kv{"SUBMIT", "SUBMIT"}, "CAMPAIGN MODIFIED")
 }
 

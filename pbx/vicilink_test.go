@@ -1489,6 +1489,22 @@ func TestViciWriterModifyKeepsForm(t *testing.T) {
 	}
 }
 
+// A modify of an existing campaign leaves auto_dial_level as the supervisor tuned it in the Vici web.
+func TestViciWriterModifyKeepsDialLevel(t *testing.T) {
+	l := newViciLab(t)
+	l.reply["GET 31"] = strings.Replace(viciReply("GET 31"), `name="auto_dial_level" value="1"`, `name="auto_dial_level" value="5"`, 1)
+	vs, ps := installed42()
+	c := cfg42()
+	c.RingTime = 30
+	plan := mustPlan(t, vs, ps, c)
+	if err := l.w.Step(context.Background(), plan, stepOf(plan, LkCampaign)); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.bodies["POST 41"]; !strings.Contains(got, "auto_dial_level=5") {
+		t.Errorf("auto_dial_level must stay as served:\n%s", got)
+	}
+}
+
 func TestViciWriterModifyGuard(t *testing.T) {
 	l := newViciLab(t)
 	l.campRow = func() string { // once the form is posted, hopper_level shows changed too
