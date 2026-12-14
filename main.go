@@ -27,6 +27,8 @@ func main() {
 			application.NewService(profiles),
 			application.NewService(&PinService{profiles: profiles}),
 			application.NewService(&CallbackService{profiles: profiles}),
+			application.NewService(&ViciLinkService{profiles: profiles}),
+			application.NewService(&ViciListService{profiles: profiles}),
 			application.NewService(&UpdateService{}),
 		},
 		Assets: application.AssetOptions{Handler: application.AssetFileServerFS(assets)},

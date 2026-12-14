@@ -45,12 +45,17 @@ type Profile struct {
 	API  APIConfig `json:"api"`
 	SSH  SSHConfig `json:"ssh"`
 	AMI  AMIConfig `json:"ami"`
+	// VoiceIP is the address the PBX answers SIP on, when it differs from Host.
+	VoiceIP string `json:"voiceIP"`
+	// Vici is the ID of the linked ViciDial profile, empty when none.
+	Vici string `json:"vici"`
 }
 
 // Normalize trims text fields and fills default ports. The API base URL stays empty unless the
 // user typed one, so APIBase keeps following the host when it is corrected.
 func (p *Profile) Normalize() {
 	p.Name, p.Host = strings.TrimSpace(p.Name), strings.TrimSpace(p.Host)
+	p.VoiceIP = strings.TrimSpace(p.VoiceIP)
 	p.API.BaseURL = strings.TrimRight(strings.TrimSpace(p.API.BaseURL), "/")
 	if p.SSH.Port == 0 {
 		p.SSH.Port = 22
@@ -75,15 +80,8 @@ func (p Profile) APIBase() string {
 
 // Validate rejects profiles the channels cannot use. Messages are shown to the user.
 func Validate(p Profile) error {
-	if strings.TrimSpace(p.Name) == "" {
-		return errors.New("el nombre es obligatorio")
-	}
-	host := strings.TrimSpace(p.Host)
-	if host == "" {
-		return errors.New("el host es obligatorio")
-	}
-	if _, _, err := net.SplitHostPort(host); err == nil || strings.ContainsAny(host, "/\\ ") {
-		return errors.New("escriba solo el nombre o la IP del host, sin http:// ni puerto (el puerto va en cada canal)")
+	if err := validNameHost(p.Name, p.Host, p.VoiceIP); err != nil {
+		return err
 	}
 	if p.API.Enabled {
 		u, err := url.Parse(p.APIBase())
@@ -113,10 +111,34 @@ func Validate(p Profile) error {
 	return nil
 }
 
+// validNameHost is the check every server profile shares: name, bare host and optional voice IP.
+func validNameHost(name, host, voiceIP string) error {
+	if strings.TrimSpace(name) == "" {
+		return errors.New("el nombre es obligatorio")
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return errors.New("el host es obligatorio")
+	}
+	if _, _, err := net.SplitHostPort(host); err == nil || strings.ContainsAny(host, "/\\ ") {
+		return errors.New("escriba solo el nombre o la IP del host, sin http:// ni puerto (el puerto va en cada canal)")
+	}
+	return validVoiceIP(strings.TrimSpace(voiceIP))
+}
+
+// validVoiceIP accepts an empty value or an IP address.
+func validVoiceIP(ip string) error {
+	if ip != "" && net.ParseIP(ip) == nil {
+		return fmt.Errorf("la IP de voz %q no es una dirección IP válida", ip)
+	}
+	return nil
+}
+
 type fileData struct {
-	Active   string    `json:"active"`
-	Folio    int       `json:"folio"` // last work-order number issued
-	Profiles []Profile `json:"profiles"`
+	Active   string        `json:"active"`
+	Folio    int           `json:"folio"` // last work-order number issued
+	Profiles []Profile     `json:"profiles"`
+	Vicis    []ViciProfile `json:"vicidials"`
 }
 
 // Store persists profiles as JSON. Not safe for concurrent use; callers serialize access.

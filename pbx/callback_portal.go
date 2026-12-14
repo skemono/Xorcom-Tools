@@ -2,6 +2,8 @@ package pbx
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,66 +55,90 @@ func OpenCallbackPortal(ctx context.Context, p Profile, sec Secrets) (*CallbackP
 
 func (cp *CallbackPortal) Close() { cp.pt.client.CloseIdleConnections() }
 
-// queueTablesSQL finds every other table with a queue_id column (agents, departments, …) and its
-// primary key columns.
-const queueTablesSQL = "SELECT q.table_name AS t, IFNULL(GROUP_CONCAT(k.column_name), '') AS pk FROM information_schema.columns q " +
-	"LEFT JOIN information_schema.columns k ON k.table_schema = q.table_schema AND k.table_name = q.table_name AND k.column_key = 'PRI' " +
-	"WHERE q.table_schema = 'ombutel' AND q.column_name = 'queue_id' AND q.table_name NOT IN ('ombu_queues', 'ombu_queue_params') " +
-	"GROUP BY q.table_name ORDER BY q.table_name;"
+// PortalSession is the portal session F-04 uses; it is F-03's.
+type PortalSession = CallbackPortal
+
+var OpenPortalSession = OpenCallbackPortal
 
 var reTableName = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 
-// queueSnapshot is everything the portal's queue form can save, compared around a save: the queue's
-// row, its CUSTOM params ("param:<name>") and its rows in every other table with a queue_id column
-// ("table:<name>#<n>", sorted). A single-column primary key named *_id is left out: the portal may
-// renumber those rows on a save without changing them.
-func queueSnapshot(ctx context.Context, p Profile, sec Secrets, id int) (map[string]string, error) {
-	tables, err := MySQL(ctx, p, sec, queueTablesSQL)
+// keyedTablesSQL finds every table with a key column (agents, departments, …) and its primary key
+// columns, except the tables in exclude. key and exclude are identifiers (reTableName).
+func keyedTablesSQL(key string, exclude []string) string {
+	skip := "''"
+	for _, t := range exclude {
+		skip += ", '" + t + "'"
+	}
+	return "SELECT q.table_name AS t, IFNULL(GROUP_CONCAT(k.column_name), '') AS pk FROM information_schema.columns q " +
+		"LEFT JOIN information_schema.columns k ON k.table_schema = q.table_schema AND k.table_name = q.table_name AND k.column_key = 'PRI' " +
+		"WHERE q.table_schema = 'ombutel' AND q.column_name = '" + key + "' AND q.table_name NOT IN (" + skip + ") " +
+		"GROUP BY q.table_name ORDER BY q.table_name;"
+}
+
+var reSecretCol = regexp.MustCompile(`(?i)secret|password|register`)
+
+// maskSecrets replaces the value of every secret-looking column with a short hash: a change still shows,
+// the value never does.
+func maskSecrets(r map[string]string) {
+	for k, v := range r {
+		if reSecretCol.MatchString(k) && v != "" {
+			h := sha256.Sum256([]byte(v))
+			r[k] = "#" + hex.EncodeToString(h[:4])
+		}
+	}
+}
+
+// keyedRows reads, in one SSH script, the head sections (name, SQL) and every table with a key column
+// holding id, except those in exclude. It returns those tables' rows as "table:<name>#<n>" (sorted, so
+// the order does not matter) and the raw head sections by name. A single-column primary key named *_id
+// is left out of each row: the portal may renumber those rows on a save without changing them. Secret
+// columns are hashed (maskSecrets). what and tables are Spanish nouns for the errors ("la cola", "colas").
+func keyedRows(ctx context.Context, p Profile, sec Secrets, key string, id int, exclude []string, what, tables string, head ...[2]string) (map[string]string, map[string]string, error) {
+	for _, n := range append([]string{key}, exclude...) {
+		if !reTableName.MatchString(n) {
+			return nil, nil, fmt.Errorf("identificador inesperado «%s»", n)
+		}
+	}
+	found, err := MySQL(ctx, p, sec, keyedTablesSQL(key, exclude))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var b strings.Builder
-	sqlSection(&b, "queue", fmt.Sprintf("SELECT * FROM ombu_queues WHERE queue_id = %d;", id))
-	sqlSection(&b, "params", fmt.Sprintf("SELECT name, value FROM ombu_queue_params WHERE queue_id = %d;", id))
-	for _, t := range tables {
+	need := make([]string, 0, len(head)+len(found))
+	for _, h := range head {
+		sqlSection(&b, h[0], h[1])
+		need = append(need, h[0])
+	}
+	for _, t := range found {
 		if !reTableName.MatchString(t["t"]) {
-			return nil, fmt.Errorf("la PBX tiene una tabla de colas con un nombre inesperado «%s»", t["t"])
+			return nil, nil, fmt.Errorf("la PBX tiene una tabla de %s con un nombre inesperado «%s»", tables, t["t"])
 		}
-		sqlSection(&b, "table "+t["t"], fmt.Sprintf("SELECT * FROM `%s` WHERE queue_id = %d;", t["t"], id))
+		sqlSection(&b, "table "+t["t"], fmt.Sprintf("SELECT * FROM `%s` WHERE %s = %d;", t["t"], key, id))
+		need = append(need, "table "+t["t"])
 	}
 	out, err := SSHExec(ctx, p, sec.SSH, sec.SSHKey, "bash -s", strings.NewReader(b.String()))
 	if err != nil {
-		return nil, fmt.Errorf("MySQL: %w", err)
+		return nil, nil, fmt.Errorf("MySQL: %w", err)
 	}
 	secs, err := splitSections(out)
 	if err != nil {
-		return nil, err
-	}
-	need := []string{"queue", "params"}
-	for _, t := range tables {
-		need = append(need, "table "+t["t"])
+		return nil, nil, err
 	}
 	for _, n := range need { // a cut-short answer must not look like "nothing there"
 		if _, ok := secs[n]; !ok {
-			return nil, fmt.Errorf("respuesta incompleta de la PBX al leer la cola %d", id)
+			return nil, nil, fmt.Errorf("respuesta incompleta de la PBX al leer %s %d", what, id)
 		}
 	}
-	rows := parseBatch(secs["queue"])
-	if len(rows) != 1 {
-		return nil, fmt.Errorf("la cola %d no existe", id)
-	}
-	snap := rows[0]
-	for _, r := range parseBatch(secs["params"]) {
-		snap["param:"+r["name"]] = r["value"]
-	}
-	for _, t := range tables {
+	snap := map[string]string{}
+	for _, t := range found {
 		skip := t["pk"]
-		if strings.Contains(skip, ",") || !strings.HasSuffix(skip, "_id") || skip == "queue_id" {
+		if strings.Contains(skip, ",") || !strings.HasSuffix(skip, "_id") || skip == key {
 			skip = "" // a composite key or a non-id key is data
 		}
 		var canon []string
 		for _, r := range parseBatch(secs["table "+t["t"]]) {
 			delete(r, skip)
+			maskSecrets(r)
 			cols := make([]string, 0, len(r))
 			for k, v := range r {
 				cols = append(cols, k+"="+strconv.Quote(v))
@@ -124,6 +150,29 @@ func queueSnapshot(ctx context.Context, p Profile, sec Secrets, id int) (map[str
 		for i, c := range canon {
 			snap[fmt.Sprintf("table:%s#%d", t["t"], i)] = c
 		}
+	}
+	return snap, secs, nil
+}
+
+// queueSnapshot is everything the portal's queue form can save, compared around a save: the queue's
+// row, its CUSTOM params ("param:<name>") and its rows in every other table with a queue_id column
+// ("table:<name>#<n>", sorted).
+func queueSnapshot(ctx context.Context, p Profile, sec Secrets, id int) (map[string]string, error) {
+	snap, secs, err := keyedRows(ctx, p, sec, "queue_id", id, []string{"ombu_queues", "ombu_queue_params"}, "la cola", "colas",
+		[2]string{"queue", fmt.Sprintf("SELECT * FROM ombu_queues WHERE queue_id = %d;", id)},
+		[2]string{"params", fmt.Sprintf("SELECT name, value FROM ombu_queue_params WHERE queue_id = %d;", id)})
+	if err != nil {
+		return nil, err
+	}
+	rows := parseBatch(secs["queue"])
+	if len(rows) != 1 {
+		return nil, fmt.Errorf("la cola %d no existe", id)
+	}
+	for k, v := range rows[0] {
+		snap[k] = v
+	}
+	for _, r := range parseBatch(secs["params"]) {
+		snap["param:"+r["name"]] = r["value"]
 	}
 	return snap, nil
 }
@@ -452,35 +501,93 @@ func hasFieldValue(f [][2]string, name, val string) bool {
 // formFields returns what a browser's new FormData(form) would send for the form with id formID, in
 // document order: named controls that are not disabled, without unchecked checkboxes/radios, buttons and files.
 func formFields(doc, formID string) ([][2]string, error) {
-	root, err := html.Parse(strings.NewReader(doc))
+	f, err := formFieldsWhere(doc, func(id string, _ [][2]string) bool { return id == formID })
 	if err != nil {
-		return nil, err
-	}
-	var form *html.Node
-	var find func(*html.Node)
-	find = func(n *html.Node) {
-		if form != nil {
-			return
-		}
-		if n.Type == html.ElementNode && n.Data == "form" && attr(n, "id") == formID {
-			form = n
-			return
-		}
-		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			find(c)
-		}
-	}
-	find(root)
-	if form == nil {
 		return nil, fmt.Errorf("el portal no devolvió el formulario «%s»", formID)
 	}
-	var out [][2]string
-	var walk func(*html.Node)
-	walk = func(n *html.Node) {
-		if n.Type == html.ElementNode && attr(n, "name") != "" && !hasAttr(n, "disabled") {
-			name := attr(n, "name")
-			switch n.Data {
+	return f, nil
+}
+
+// formFieldsWhere is formFields for the first form whose id and fields satisfy want (pages without form ids,
+// like the ViciDial admin, are told apart by their hidden fields). Like the browser's form pointer, a control
+// belongs to the form opened before it until that form's </form>, wherever the tree parser would close the
+// <form> element: the ViciDial opens forms in one table cell and closes them in another.
+func formFieldsWhere(doc string, want func(id string, fields [][2]string) bool) ([][2]string, error) {
+	type form struct {
+		id     string
+		fields [][2]string
+	}
+	var forms []*form
+	var cur *form             // the form pointer: nil outside a form; a <form> inside one is ignored, as browsers do
+	var sel, opt *html.Node   // the open <select> (built as a node for selectedValues) and its open <option>
+	var selFor, areaFor *form // the forms the open select / textarea post into (nil: not posted)
+	var areaName string
+	var area *strings.Builder
+	usable := func(n *html.Node) bool { return cur != nil && attr(n, "name") != "" && !hasAttr(n, "disabled") }
+	closeSelect := func() {
+		if sel != nil && selFor != nil {
+			for _, v := range selectedValues(sel) {
+				selFor.fields = append(selFor.fields, [2]string{attr(sel, "name"), v})
+			}
+		}
+		sel, opt, selFor = nil, nil, nil
+	}
+	z := html.NewTokenizer(strings.NewReader(doc))
+	for tt := z.Next(); tt != html.ErrorToken; tt = z.Next() {
+		t := z.Token()
+		n := &html.Node{Type: html.ElementNode, Data: t.Data, Attr: t.Attr}
+		switch tt {
+		case html.TextToken:
+			switch {
+			case area != nil:
+				area.WriteString(t.Data)
+			case opt != nil:
+				opt.AppendChild(&html.Node{Type: html.TextNode, Data: t.Data})
+			}
+		case html.EndTagToken:
+			switch t.Data {
+			case "form":
+				closeSelect()
+				cur = nil
+			case "select":
+				closeSelect()
+			case "option":
+				opt = nil
+			case "textarea":
+				if area != nil && areaFor != nil {
+					// the tree parser drops one newline right after <textarea>; so does the browser's value
+					areaFor.fields = append(areaFor.fields, [2]string{areaName, strings.TrimPrefix(area.String(), "\n")})
+				}
+				area, areaFor = nil, nil
+			}
+		case html.StartTagToken, html.SelfClosingTagToken:
+			switch t.Data {
+			case "form":
+				if cur == nil {
+					cur = &form{id: attr(n, "id")}
+					forms = append(forms, cur)
+				}
+			case "select":
+				closeSelect()
+				sel = n
+				if usable(n) {
+					selFor = cur
+				}
+			case "option":
+				if sel != nil {
+					opt = n
+					sel.AppendChild(n)
+				}
+			case "textarea":
+				area, areaFor, areaName = &strings.Builder{}, nil, attr(n, "name")
+				if usable(n) {
+					areaFor = cur
+				}
 			case "input":
+				if !usable(n) {
+					break
+				}
+				name := attr(n, "name")
 				switch strings.ToLower(attr(n, "type")) {
 				case "submit", "button", "file", "image", "reset":
 				case "checkbox", "radio":
@@ -489,27 +596,21 @@ func formFields(doc, formID string) ([][2]string, error) {
 						if !hasAttr(n, "value") {
 							v = "on"
 						}
-						out = append(out, [2]string{name, v})
+						cur.fields = append(cur.fields, [2]string{name, v})
 					}
 				default:
-					out = append(out, [2]string{name, attr(n, "value")})
+					cur.fields = append(cur.fields, [2]string{name, attr(n, "value")})
 				}
-			case "select":
-				for _, v := range selectedValues(n) {
-					out = append(out, [2]string{name, v})
-				}
-				return
-			case "textarea":
-				out = append(out, [2]string{name, nodeText(n)})
-				return
 			}
 		}
-		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			walk(c)
+	}
+	closeSelect()
+	for _, f := range forms {
+		if want(f.id, f.fields) {
+			return f.fields, nil
 		}
 	}
-	walk(form)
-	return out, nil
+	return nil, errors.New("no se encontró el formulario en la página")
 }
 
 func attr(n *html.Node, key string) string {

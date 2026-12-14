@@ -424,3 +424,14 @@ func TestCheckSkipsDisabledAndIsolatesFailures(t *testing.T) {
 		t.Fatalf("ami must succeed despite the api failure: %+v", res[2])
 	}
 }
+
+func TestValidateVoiceIP(t *testing.T) {
+	p := Profile{Name: "P", Host: "10.0.0.2", VoiceIP: "10.0.0.2"}
+	if err := Validate(p); err != nil {
+		t.Fatalf("valid voice IP rejected: %v", err)
+	}
+	p.VoiceIP = "abc"
+	if err := Validate(p); err == nil || !strings.Contains(err.Error(), "IP de voz") {
+		t.Fatalf("want IP de voz error, got %v", err)
+	}
+}

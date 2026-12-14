@@ -8,12 +8,23 @@ import (
 
 // mysqlCmd reaches the CompletePBX database as root over the socket (no DB password).
 // --unbuffered flushes each result as it comes, so ApplyPins sees its progress counts live.
-const mysqlCmd = "mysql --batch --unbuffered --default-character-set=utf8 ombutel"
+const mysqlBase = "mysql --batch --unbuffered --default-character-set=utf8 "
+
+const mysqlCmd = mysqlBase + "ombutel"
 
 // MySQL sends sql on stdin and returns the rows of its single result set by column name.
 // Keep one SELECT per call: --batch prints consecutive result sets with no separator.
 func MySQL(ctx context.Context, p Profile, sec Secrets, sql string) ([]map[string]string, error) {
-	out, err := SSHExec(ctx, p, sec.SSH, sec.SSHKey, mysqlCmd, strings.NewReader(sql))
+	return mysqlIn(ctx, p, sec, "ombutel", sql)
+}
+
+// ViciMySQL is MySQL against the ViciDial "asterisk" database.
+func ViciMySQL(ctx context.Context, v ViciProfile, sec ViciSecrets, sql string) ([]map[string]string, error) {
+	return mysqlIn(ctx, v.SSHTarget(), Secrets{SSH: sec.SSH, SSHKey: sec.SSHKey}, "asterisk", sql)
+}
+
+func mysqlIn(ctx context.Context, p Profile, sec Secrets, db, sql string) ([]map[string]string, error) {
+	out, err := SSHExec(ctx, p, sec.SSH, sec.SSHKey, mysqlBase+db, strings.NewReader(sql))
 	if err != nil {
 		return nil, fmt.Errorf("MySQL: %w", err)
 	}

@@ -1,0 +1,9 @@
+[xorcom42]
+type=wizard
+remote_hosts=10.0.0.2
+endpoint/context=trunkinbound
+endpoint/disallow=all
+endpoint/allow=ulaw
+endpoint/direct_media=no
+endpoint/dtmf_mode=rfc4733
+aor/qualify_frequency=60

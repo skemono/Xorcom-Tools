@@ -122,6 +122,11 @@ export interface CallbackPlan {
     "queues": string[] | null;
     "routes": CallbackRoute[] | null;
     "dialplan": string;
+
+    /**
+     * hand-made files the retire step moves aside
+     */
+    "retire": string[] | null;
     "steps": CallbackStep[] | null;
 
     /**
@@ -227,6 +232,16 @@ export interface CallbackState {
      * how many of the 3 contexts Asterisk has loaded
      */
     "contexts": number;
+
+    /**
+     * hand-made files holding only the 3 contexts: Aplicar moves them aside
+     */
+    "otherFiles": string[] | null;
+
+    /**
+     * hand-made files that also hold other contexts: Aplicar is blocked
+     */
+    "mixedFiles": string[] | null;
     "takenCodes": { [_ in string]?: boolean } | null;
     "waiting": CallbackWaiting[] | null;
 
@@ -284,6 +299,168 @@ export interface ChannelResult {
 }
 
 /**
+ * HopperRow is one lead waiting in a campaign's hopper; Order is its 1-based position.
+ */
+export interface HopperRow {
+    "order": number;
+    "leadId": number;
+    "priority": number;
+    "phone": string;
+    "status": string;
+}
+
+export interface Lead {
+    "line": number;
+    "phone": string;
+    "name": string;
+}
+
+/**
+ * LinkConfig holds the F-04 settings: the link between a CompletePBX and a ViciDial server.
+ */
+export interface LinkConfig {
+    "viciId": string;
+
+    /**
+     * two-digit site code, 10-99
+     */
+    "site": string;
+    "pbxVoiceIp": string;
+    "viciVoiceIp": string;
+
+    /**
+     * "ringgroup" | "queue"
+     */
+    "dest": string;
+    "queue": string;
+    "ringGroup": string;
+    "members": string[] | null;
+    "ringTime": number;
+    "moh": boolean;
+
+    /**
+     * mark unanswered transfers SINAG in Vici
+     */
+    "noAnswer": boolean;
+
+    /**
+     * played when nobody answers; needs NoAnswer
+     */
+    "audio": string;
+    "recycleDelay": number;
+    "recycleMax": number;
+
+    /**
+     * agent sees "Cliente <number>"
+     */
+    "agentName": boolean;
+    "record": boolean;
+    "lines": number;
+    "callTime": string;
+    "prefix": string;
+    "cosId": number;
+    "fail2ban": boolean;
+    "firewall": boolean;
+    "ntp": boolean;
+}
+
+/**
+ * LinkPBXState is everything F-04 needs to know about the CompletePBX, read in one SSH session.
+ */
+export interface LinkPBXState {
+    "hasCC": boolean;
+    "addrs": string[] | null;
+    "routeSrc": string;
+    "trunks": XTrunk[] | null;
+    "ringGroups": XRingGroup[] | null;
+    "queues": XQueue[] | null;
+    "extensions": XExtension[] | null;
+    "classes": XClass[] | null;
+
+    /**
+     * SQL-taken numbers 8100-8199
+     */
+    "taken": { [_ in string]?: boolean } | null;
+
+    /**
+     * the asked RingGroup is free in cos-all-local
+     */
+    "ringGroupFree": boolean;
+    "intrusion": XWhite[] | null;
+    "firewall": XWhite[] | null;
+    "firewallOn": boolean;
+    "ntpReachable": number;
+    "ntpFile": string;
+    "activeCalls": number;
+
+    /**
+     * `sip show peer vicidial<Site>`: Status
+     */
+    "peer": string;
+
+    /**
+     * the Addr->IP host, without the port
+     */
+    "peerAddr": string;
+}
+
+export interface LinkPlan {
+    "remove": boolean;
+    "config": LinkConfig;
+    "steps": LinkStep[] | null;
+
+    /**
+     * carrier texts the carrier step writes ("" on Quitar)
+     */
+    "dialplan": string;
+    "account": string;
+    "addUsers": string[] | null;
+    "delUsers": string[] | null;
+    "warnings": string[] | null;
+}
+
+/**
+ * LinkStep is one line of the plan. Box is "vici" or "pbx".
+ */
+export interface LinkStep {
+    "kind": string;
+    "box": string;
+    "action": string;
+    "label": string;
+    "before": string;
+    "after": string;
+    "status": string;
+    "error": string;
+}
+
+export interface ListSummary {
+    "site": string;
+    "campaign": string;
+    "listId": string;
+    "pbxName": string;
+    "statuses": StatusCount[] | null;
+    "total": number;
+    "hopper": number;
+    "liveCalls": number;
+    "agentActive": boolean;
+}
+
+export interface LoadPlan {
+    "valid": Lead[] | null;
+
+    /**
+     * lines repeating an earlier number of the file
+     */
+    "dupInFile": number[] | null;
+
+    /**
+     * lines whose number is already in the list
+     */
+    "inList": number[] | null;
+    "invalid": number[] | null;
+}
+
+/**
  * PinList is a row of ombu_pin_lists with its current entry count.
  */
 export interface PinList {
@@ -322,6 +499,16 @@ export interface Profile {
     "api": APIConfig;
     "ssh": SSHConfig;
     "ami": AMIConfig;
+
+    /**
+     * VoiceIP is the address the PBX answers SIP on, when it differs from Host.
+     */
+    "voiceIP": string;
+
+    /**
+     * Vici is the ID of the linked ViciDial profile, empty when none.
+     */
+    "vici": string;
 }
 
 export interface SSHConfig {
@@ -344,4 +531,198 @@ export interface Secrets {
      */
     "sshKey": string;
     "ami": string;
+}
+
+export interface StatusCount {
+    "status": string;
+    "count": number;
+}
+
+export interface ViciCampStatus {
+    "campaign": string;
+    "status": string;
+    "name": string;
+    "selectable": boolean;
+}
+
+export interface ViciCampaign {
+    "id": string;
+    "name": string;
+    "dialPrefix": string;
+    "callTime": string;
+    "recording": string;
+    "dialStatuses": string;
+    "dialMethod": string;
+    "dialTimeout": number;
+    "active": boolean;
+    "omitPhoneCode": boolean;
+}
+
+/**
+ * Account only for F-04 carriers
+ */
+export interface ViciCarrier {
+    "id": string;
+    "name": string;
+    "description": string;
+    "host": string;
+    "account": string;
+    "dialplan": string;
+    "active": boolean;
+}
+
+export interface ViciList {
+    "id": string;
+    "name": string;
+    "campaign": string;
+    "active": boolean;
+    "leads": number;
+}
+
+/**
+ * ViciProfile is a ViciDial server: its admin web/API and the SSH used to read its database.
+ */
+export interface ViciProfile {
+    "id": string;
+    "name": string;
+    "host": string;
+    "voiceIP": string;
+    "web": ViciWebConfig;
+    "ssh": SSHConfig;
+}
+
+export interface ViciRecycle {
+    "id": number;
+    "campaign": string;
+    "status": string;
+    "delay": number;
+    "max": number;
+    "active": boolean;
+}
+
+export interface ViciRemoteAgent {
+    "id": number;
+    "userStart": string;
+    "confExten": string;
+    "status": string;
+    "campaign": string;
+    "lines": number;
+}
+
+/**
+ * ViciSecrets travel UI -> Go only. An empty field means "keep what is stored".
+ */
+export interface ViciSecrets {
+    "web": string;
+    "ssh": string;
+
+    /**
+     * passphrase of the SSH key file
+     */
+    "sshKey": string;
+}
+
+/**
+ * ViciState is everything F-04 needs to know about the ViciDial server, read in one SSH session.
+ */
+export interface ViciState {
+    "serverIP": string;
+    "addrs": string[] | null;
+    "routeSrc": string;
+    "carriers": ViciCarrier[] | null;
+    "campaigns": ViciCampaign[] | null;
+    "lists": ViciList[] | null;
+    "users": string[] | null;
+
+    /**
+     * user -> full name
+     */
+    "userNames": { [_ in string]?: string } | null;
+    "agents": ViciRemoteAgent[] | null;
+    "campStatuses": ViciCampStatus[] | null;
+    "recycles": ViciRecycle[] | null;
+    "callTimes": string[] | null;
+    "sounds": string[] | null;
+    "liveCalls": { [_ in string]?: number } | null;
+
+    /**
+     * "f04-42.conf" -> content
+     */
+    "ntpFiles": { [_ in string]?: string } | null;
+
+    /**
+     * site -> PBX address of F-04's tagged public.xml rule
+     */
+    "ntpRules": { [_ in string]?: string } | null;
+    "firewalldUp": boolean;
+
+    /**
+     * number -> matching patterns in default
+     */
+    "probes": { [_ in string]?: string[] | null } | null;
+
+    /**
+     * `sip show peer xorcom<Site>`: Status ("OK (2 ms)", "UNREACHABLE", "")
+     */
+    "peer": string;
+
+    /**
+     * the Addr->IP host, without the port
+     */
+    "peerAddr": string;
+}
+
+export interface ViciWebConfig {
+    "baseURL": string;
+    "user": string;
+}
+
+export interface XClass {
+    "id": number;
+    "name": string;
+    "description": string;
+}
+
+export interface XExtension {
+    "id": number;
+    "number": string;
+    "name": string;
+}
+
+export interface XQueue {
+    "id": number;
+    "members": number;
+    "extension": string;
+    "description": string;
+}
+
+export interface XRingGroup {
+    "id": number;
+    "musicGroupID": number;
+    "ringbackID": number;
+    "destinationID": number;
+    "ringTime": number;
+    "extension": string;
+    "description": string;
+    "strategy": string;
+    "members": string[] | null;
+}
+
+/**
+ * Host = outgoing_host, else incoming_host; Peer = outgoing_username, the SIP peer name
+ */
+export interface XTrunk {
+    "id": number;
+    "cosID": number;
+    "description": string;
+    "tech": string;
+    "host": string;
+    "peer": string;
+}
+
+export interface XWhite {
+    "id": number;
+    "host": string;
+    "description": string;
+    "enabled": boolean;
 }

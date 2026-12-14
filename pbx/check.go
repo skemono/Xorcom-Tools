@@ -25,11 +25,7 @@ const checkTimeout = 10 * time.Second
 
 // Check runs every enabled channel concurrently; one failure never stops the others.
 func Check(ctx context.Context, p Profile, s Secrets) []ChannelResult {
-	probes := []struct {
-		channel string
-		enabled bool
-		run     func(context.Context) (string, error)
-	}{
+	return runProbes(ctx, []probe{
 		{"api", p.API.Enabled, func(ctx context.Context) (string, error) { return APICheck(ctx, p, s.API) }},
 		{"ssh", p.SSH.Enabled, func(ctx context.Context) (string, error) {
 			host, err := SSHRun(ctx, p, s.SSH, s.SSHKey, "uname -n")
@@ -45,7 +41,17 @@ func Check(ctx context.Context, p Profile, s Secrets) []ChannelResult {
 			}
 			return "sesión AMI aceptada (" + banner + ")", nil
 		}},
-	}
+	})
+}
+
+type probe struct {
+	channel string
+	enabled bool
+	run     func(context.Context) (string, error)
+}
+
+// runProbes runs the enabled probes concurrently, each with its own timeout.
+func runProbes(ctx context.Context, probes []probe) []ChannelResult {
 	results := make([]ChannelResult, len(probes))
 	var wg sync.WaitGroup
 	for i, pr := range probes {

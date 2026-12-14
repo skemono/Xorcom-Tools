@@ -1,7 +1,7 @@
 # Utilidades XORCOM
 
 Herramientas de escritorio (Windows) para automatizar la configuración de Xorcom CompletePBX 5.
-Cada herramienta es un formulario del talonario: F-01 Conexiones, F-02 PINes masivos, F-03 Devolución de llamada (solo PBX con Call Center).
+Cada herramienta es un formulario del talonario: F-01 Conexiones, F-02 PINes masivos, F-03 Devolución de llamada (solo PBX con Call Center), F-04 Enlace ViciDial (enlaza la PBX con un ViciDial: ViciBox 13 con PJSIP en el 5060) y F-05 Listas ViciDial (carga y reseteo de leads, arranque y paro de la marcación).
 
 ## Desarrollo
 

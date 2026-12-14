@@ -5,6 +5,18 @@
 // @ts-ignore: Unused imports
 import * as pbx$0 from "./pbx/models.js";
 
+export interface CSVHead {
+    "header": string[] | null;
+    "sample": (string[] | null)[] | null;
+
+    /**
+     * -1: no column looks like phones
+     */
+    "phoneCol": number;
+    "encoding": string;
+    "separator": string;
+}
+
 export interface CallbackPreview {
     "plan": pbx$0.CallbackPlan;
 
@@ -46,6 +58,83 @@ export interface CallbackView {
     "ivr": pbx$0.CallbackIVR | null;
 }
 
+/**
+ * DialAction is the outcome of Arrancar or Detener, with the work-order number of the write.
+ */
+export interface DialAction {
+    "folio": number;
+    "message": string;
+}
+
+export interface ItemFail {
+    "line": number;
+    "leadId": number;
+    "phone": string;
+    "error": string;
+}
+
+export interface ItemsResult {
+    "folio": number;
+    "done": number;
+    "already": number;
+    "failed": ItemFail[] | null;
+}
+
+export interface LinkPreview {
+    "plan": pbx$0.LinkPlan;
+    "route": string;
+    "new": number;
+    "skip": number;
+    "blocked": number;
+}
+
+export interface LinkResult {
+    "folio": number;
+    "steps": pbx$0.LinkStep[] | null;
+    "applied": number;
+    "skipped": number;
+    "failed": number;
+    "notRun": number;
+    "warnings": string[] | null;
+}
+
+export interface LinkView {
+    "vicis": pbx$0.ViciProfile[] | null;
+    "viciID": string;
+    "linked": boolean;
+
+    /**
+     * linked, but the carrier was edited by hand
+     */
+    "distinct": boolean;
+    "site": string;
+    "config": pbx$0.LinkConfig;
+    "destAuto": string;
+    "ntpOffered": boolean;
+    "pbx": pbx$0.LinkPBXState;
+    "vici": pbx$0.ViciState;
+
+    /**
+     * why no code is free
+     */
+    "noSite": string;
+
+    /**
+     * QueueAnswers: a queue destination answers on entry, so "Si nadie contesta" cannot be used with it.
+     */
+    "queueAnswers": boolean;
+
+    /**
+     * SavedVici is the Vici id saved in the PBX profile (Quitar is reachable through it even without a carrier).
+     */
+    "savedVici": string;
+}
+
+export interface LoadPreview {
+    "plan": pbx$0.LoadPlan;
+    "listId": string;
+}
+
 export interface PinApplyResult {
     "folio": number;
     "rows": pbx$0.PinRow[] | null;
@@ -72,11 +161,17 @@ export interface ProfileView {
 export interface ProfilesView {
     "active": string;
     "profiles": ProfileView[] | null;
+    "vicis": ViciView[] | null;
 
     /**
      * backup path of a corrupt profiles file, reported once
      */
     "recovered": string;
+}
+
+export interface ResetPreview {
+    "counts": pbx$0.StatusCount[] | null;
+    "total": number;
 }
 
 export interface SecretFlags {
@@ -90,4 +185,15 @@ export interface UpdateInfo {
     "current": string;
     "latest": string;
     "available": boolean;
+}
+
+export interface ViciSecretFlags {
+    "web": boolean;
+    "ssh": boolean;
+    "sshKey": boolean;
+}
+
+export interface ViciView {
+    "profile": pbx$0.ViciProfile;
+    "has": ViciSecretFlags;
 }

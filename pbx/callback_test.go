@@ -5,14 +5,17 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -774,6 +777,33 @@ func TestFormFields(t *testing.T) {
 	}
 }
 
+// The ViciDial recycle page (lab, 2.14) opens the form in one table cell and closes it in another: the browser
+// still gives the form every control up to </form>, so F-04 must too.
+const viciRecycleRow = `<table><tr><td>STATUS</td><td>ATTEMPT DELAY</td></tr>
+<tr bgcolor="#9BB9FB"><td><font size=2> &nbsp; SINAG<form action=/vicidial/admin.php method=POST>
+<input type=hidden name=status value="SINAG"> <input type=hidden name=campaign_id value="XCOM10"> <input type=hidden name=ADD value=45></td>
+<td><font size=1><input type=text size=7 maxlength=5 name=attempt_delay value="1800"></td>
+<td><font size=1><input type=text size=5 maxlength=3 name=attempt_maximum value="3"></td>
+<td align=right><font size=2>0 &nbsp; </td>
+<td><select size=1 name=active><option value='Y'>Y</option><option value='N'>N</option><option value='N' SELECTED>N</option></select></td>
+<td><font size=1><input style='background-color:#EFEFEF' type=submit name=submit value='MODIFY'></form></td></tr>
+<tr><td><form action=/vicidial/admin.php method=POST><input type=hidden name=ADD value=25><input name=attempt_delay value=""></form></td></tr></table>`
+
+func TestFormFieldsFollowFormPointer(t *testing.T) {
+	got, err := formFieldsWhere(viciRecycleRow, func(_ string, f [][2]string) bool { return formIs(kv{"ADD", "45"})(f) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [][2]string{{"status", "SINAG"}, {"campaign_id", "XCOM10"}, {"ADD", "45"}, {"attempt_delay", "1800"}, {"attempt_maximum", "3"}, {"active", "N"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+	got, _ = formFieldsWhere(viciRecycleRow, func(_ string, f [][2]string) bool { return formIs(kv{"ADD", "25"})(f) })
+	if want := [][2]string{{"ADD", "25"}, {"attempt_delay", ""}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("second form: got %v want %v", got, want)
+	}
+}
+
 func lastCall(t *testing.T, calls *[][][2]string) [][2]string {
 	if len(*calls) == 0 {
 		t.Fatal("the portal got no request")
@@ -1249,5 +1279,30 @@ func TestPortalDialogFalseIsNoFailure(t *testing.T) {
 		if (err != nil) != fails || fails && !strings.Contains(err.Error(), "mal") {
 			t.Errorf("%s: want failure %v, got %v", body, fails, err)
 		}
+	}
+}
+
+// A portal POST must never ride an idle keep-alive connection: a production box answered "EOF" when Apache
+// closed it while F-03 spent seconds on its SSH steps between the login and the save.
+func TestPortalOpensAConnectionPerRequest(t *testing.T) {
+	var conns atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"state":"success"}`)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+	pt, _ := newPortal(Profile{API: APIConfig{BaseURL: srv.URL}})
+	for range 2 {
+		if _, err := pt.call(context.Background(), [][2]string{{"class", "x"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := conns.Load(); n != 2 {
+		t.Fatalf("2 requests used %d connection(s): keep-alive reuse is back", n)
 	}
 }

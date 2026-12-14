@@ -130,9 +130,13 @@ var callbackSQL = []struct{ name, sql string }{
 	{"categories", "SELECT category_id AS id, name FROM ombu_destination_categories WHERE name IN ('custom','custom_application','queue','queue_priority','terminate_call');"},
 }
 
-// sqlSection adds one query to a bash -s script: its "@@f03 <name>" mark, then its rows (or an error mark).
-func sqlSection(b *strings.Builder, name, sql string) {
-	fmt.Fprintf(b, "echo '%s%s'\n%s <<'SQL' || echo '%serror %s'\n%s\nSQL\n", sectionMark, name, mysqlCmd, sectionMark, name, sql)
+// sqlSection adds one query on the CompletePBX database to a bash -s script: its "@@f03 <name>" mark, then
+// its rows (or an error mark).
+func sqlSection(b *strings.Builder, name, sql string) { sqlSectionDB(b, "ombutel", name, sql) }
+
+// sqlSectionDB is sqlSection against another database (the ViciDial "asterisk" one).
+func sqlSectionDB(b *strings.Builder, db, name, sql string) {
+	fmt.Fprintf(b, "echo '%s%s'\n%s%s <<'SQL' || echo '%serror %s'\n%s\nSQL\n", sectionMark, name, mysqlBase, db, sectionMark, name, sql)
 }
 
 // callbackStateScript reads the whole state; every section starts with "@@f03 <name>". codes must be digits.
