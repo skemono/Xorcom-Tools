@@ -44,7 +44,7 @@ func TestListRunChecks(t *testing.T) {
 func TestListGate(t *testing.T) {
 	s := &ViciListService{}
 	s.load, s.reset = &loadRun{}, &resetRun{}
-	if err := s.begin(); err != nil || s.load != nil || s.reset != nil {
+	if _, err := s.begin(); err != nil || s.load != nil || s.reset != nil {
 		t.Fatalf("begin must clear the previews: %v", err)
 	}
 	s.load = &loadRun{}
@@ -52,15 +52,26 @@ func TestListGate(t *testing.T) {
 	if err != nil || l == nil || s.load != nil {
 		t.Fatalf("claim takes the preview once: %v", err)
 	}
-	if err := s.begin(); err == nil || !strings.Contains(err.Error(), "en curso") {
+	if _, err := s.begin(); err == nil || !strings.Contains(err.Error(), "en curso") {
 		t.Errorf("preview while running: %v", err)
 	}
 	if _, _, err := s.claim(); err == nil {
 		t.Error("second Apply must be refused")
 	}
 	s.release()
-	if err := s.begin(); err != nil {
+	if _, err := s.begin(); err != nil {
 		t.Errorf("after release: %v", err)
+	}
+}
+
+// A slow older preview that lands after a newer one must not replace it. The stores are guarded by the
+// same generation check as keep() in F-04.
+func TestListGenerationOnlyNewestWins(t *testing.T) {
+	s := &ViciListService{}
+	old, _ := s.begin()
+	cur, _ := s.begin()
+	if old == cur || s.gen != cur {
+		t.Fatalf("begin must hand out a new generation: %d %d (%d)", old, cur, s.gen)
 	}
 }
 

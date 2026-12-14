@@ -20,7 +20,8 @@ type ViciListService struct {
 	mu       sync.Mutex
 	load     *loadRun
 	reset    *resetRun
-	running  bool // an Apply is in progress
+	gen      uint64 // the newest preview started; an older one that lands late is dropped
+	running  bool   // an Apply is in progress
 }
 
 // listTarget is what a preview is tied to.
@@ -173,14 +174,15 @@ func firstLinked(ids []string, linked func(id string) (string, bool, error)) (id
 }
 
 // begin starts a preview: refused while an Apply runs; the previous previews are no longer applicable.
-func (s *ViciListService) begin() error {
+func (s *ViciListService) begin() (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.running {
-		return errListRunning
+		return 0, errListRunning
 	}
 	s.load, s.reset = nil, nil
-	return nil
+	s.gen++
+	return s.gen, nil
 }
 
 func (s *ViciListService) release() {
@@ -256,7 +258,8 @@ func (s *ViciListService) Columns(path string) (CSVHead, error) {
 }
 
 func (s *ViciListService) PreviewLoad(path string, phoneCol, nameCol int) (LoadPreview, error) {
-	if err := s.begin(); err != nil {
+	gen, err := s.begin()
+	if err != nil {
 		return LoadPreview{}, err
 	}
 	c, err := readLeadCSV(path)
@@ -278,7 +281,9 @@ func (s *ViciListService) PreviewLoad(path string, phoneCol, nameCol int) (LoadP
 	}
 	plan := pbx.PlanLoad(c, phoneCol, nameCol, existing)
 	s.mu.Lock()
-	s.load = &loadRun{t.listTarget, plan}
+	if gen == s.gen {
+		s.load = &loadRun{t.listTarget, plan}
+	}
 	s.mu.Unlock()
 	return LoadPreview{Plan: plan, ListID: t.listID()}, nil
 }
@@ -356,7 +361,8 @@ func runLoad(ctx context.Context, leads []pbx.Lead, add func(context.Context, pb
 }
 
 func (s *ViciListService) PreviewReset(statuses []string) (ResetPreview, error) {
-	if err := s.begin(); err != nil {
+	gen, err := s.begin()
+	if err != nil {
 		return ResetPreview{}, err
 	}
 	t, err := s.target(context.Background())
@@ -383,7 +389,9 @@ func (s *ViciListService) PreviewReset(statuses []string) (ResetPreview, error) 
 		}
 	}
 	s.mu.Lock()
-	s.reset = &resetRun{t.listTarget, statuses, ids}
+	if gen == s.gen {
+		s.reset = &resetRun{t.listTarget, statuses, ids}
+	}
 	s.mu.Unlock()
 	return pv, nil
 }

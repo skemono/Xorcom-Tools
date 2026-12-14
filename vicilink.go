@@ -19,6 +19,7 @@ type ViciLinkService struct {
 	profiles *ProfileService
 	mu       sync.Mutex
 	last     *linkRun // exactly what Apply runs: the last preview
+	gen      uint64   // the newest preview started; an older one that lands late is dropped
 	running  bool     // an Apply is in progress
 }
 
@@ -231,14 +232,15 @@ func readBoth(ctx context.Context, p pbx.Profile, sec pbx.Secrets, v pbx.ViciPro
 }
 
 // begin starts a preview: refused while an Apply runs, and the previous preview is no longer applicable.
-func (s *ViciLinkService) begin() error {
+func (s *ViciLinkService) begin() (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.running {
-		return errLinkRunning
+		return 0, errLinkRunning
 	}
 	s.last = nil
-	return nil
+	s.gen++
+	return s.gen, nil
 }
 
 // claim takes the stored preview for Apply and marks the service busy until release.
@@ -373,7 +375,8 @@ func (s *ViciLinkService) State(viciID string) (LinkView, error) {
 }
 
 func (s *ViciLinkService) PreviewInstall(c pbx.LinkConfig, testNumber string) (LinkPreview, error) {
-	if err := s.begin(); err != nil {
+	gen, err := s.begin()
+	if err != nil {
 		return LinkPreview{}, err
 	}
 	p, sec, err := s.profiles.active()
@@ -421,11 +424,12 @@ func (s *ViciLinkService) PreviewInstall(c pbx.LinkConfig, testNumber string) (L
 	if err != nil {
 		return LinkPreview{}, err
 	}
-	return s.keep(p.ID, v.ID, plan, route), nil
+	return s.keep(gen, p.ID, v.ID, plan, route), nil
 }
 
 func (s *ViciLinkService) PreviewRemove() (LinkPreview, error) {
-	if err := s.begin(); err != nil {
+	gen, err := s.begin()
+	if err != nil {
 		return LinkPreview{}, err
 	}
 	p, sec, err := s.profiles.active()
@@ -452,7 +456,7 @@ func (s *ViciLinkService) PreviewRemove() (LinkPreview, error) {
 		}
 		return LinkPreview{Plan: pbx.LinkPlan{Remove: true, Warnings: []string{"no quedaba nada instalado: se borró el enlace guardado"}}}, nil
 	}
-	return s.keep(p.ID, v.ID, plan, ""), nil
+	return s.keep(gen, p.ID, v.ID, plan, ""), nil
 }
 
 // planRemove reads both boxes and plans Quitar for the site whose carrier (or, without it, whose PBX
@@ -504,9 +508,11 @@ func removeSite(vs pbx.ViciState, ps pbx.LinkPBXState, savedVoiceIP string) (sit
 }
 
 // keep stores the preview Apply will run and counts its lines.
-func (s *ViciLinkService) keep(profileID, viciID string, plan pbx.LinkPlan, route string) LinkPreview {
+func (s *ViciLinkService) keep(gen uint64, profileID, viciID string, plan pbx.LinkPlan, route string) LinkPreview {
 	s.mu.Lock()
-	s.last = &linkRun{profileID: profileID, viciID: viciID, plan: plan}
+	if gen == s.gen {
+		s.last = &linkRun{profileID: profileID, viciID: viciID, plan: plan}
+	}
 	s.mu.Unlock()
 	pv := LinkPreview{Plan: plan, Route: route}
 	for _, st := range plan.Steps {

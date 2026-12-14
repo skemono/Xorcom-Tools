@@ -245,21 +245,33 @@ func TestSameLinkStepsSite(t *testing.T) {
 func TestLinkRunningGate(t *testing.T) {
 	s := &ViciLinkService{}
 	s.last = &linkRun{}
-	if err := s.begin(); err != nil || s.last != nil {
+	if _, err := s.begin(); err != nil || s.last != nil {
 		t.Fatalf("begin must clear the preview: %v", err)
 	}
 	if _, err := s.claim(); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.begin(); err == nil || !strings.Contains(err.Error(), "en curso") {
+	if _, err := s.begin(); err == nil || !strings.Contains(err.Error(), "en curso") {
 		t.Errorf("preview while running: %v", err)
 	}
 	if _, err := s.claim(); err == nil {
 		t.Error("second Apply must be refused")
 	}
 	s.release()
-	if err := s.begin(); err != nil {
+	if _, err := s.begin(); err != nil {
 		t.Errorf("after release: %v", err)
+	}
+}
+
+// A slow older preview that lands after a newer one must not replace it.
+func TestLateLinkPreviewIsDropped(t *testing.T) {
+	s := &ViciLinkService{}
+	old, _ := s.begin()
+	cur, _ := s.begin()
+	s.keep(cur, "p", "v", pbx.LinkPlan{Dialplan: "new"}, "")
+	s.keep(old, "p2", "v2", pbx.LinkPlan{Dialplan: "old"}, "")
+	if s.last == nil || s.last.profileID != "p" || s.last.plan.Dialplan != "new" {
+		t.Errorf("the newer preview was replaced: %+v", s.last)
 	}
 }
 
