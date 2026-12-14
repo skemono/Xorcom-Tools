@@ -538,7 +538,15 @@ systemctl restart chronyd || exit 1
 	if up {
 		return "", w.richRule(ctx, "--add-rich-rule", pbxIP)
 	}
-	// one rule per site and address: a re-run adds nothing, a rule of the site toward another address is replaced
+	// firewalld cleanly stopped removes its nft table: with no chain there is nothing to open
+	if _, err := w.ssh(ctx, "nft list chain "+nftChain); err != nil {
+		var exit *ssh.ExitError
+		if errors.As(err, &exit) {
+			return "el ViciDial no tiene firewall activo: no hace falta abrir el puerto de hora", nil
+		}
+		return "", fmt.Errorf("no se pudo consultar el firewall del ViciDial: %w", err)
+	}
+	// firewalld hangs but its chain is there: one rule per site and address, a re-run adds nothing, a rule of the site toward another address is replaced
 	nft := `if ! nft list chain ` + nftChain + ` 2>/dev/null | grep -F 'comment "f04-` + site + `"' | grep -qF 'ip saddr ` + pbxIP + ` '; then
   ` + nftDropSite(site) + `
   nft add rule ` + nftChain + ` ip saddr ` + pbxIP + ` udp dport 123 accept comment '"f04-` + site + `"' || exit 1

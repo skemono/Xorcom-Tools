@@ -1246,6 +1246,7 @@ type viciLab struct {
 	refuse   map[string]string // "POST 241111111111" -> reply text
 	campRow  func() string     // `SELECT * FROM vicidial_campaigns` reply
 	fwUp     bool              // `firewall-cmd --state` says running
+	noChain  bool              // the nft chain of firewalld's table does not exist (firewalld cleanly stopped)
 	richErr  string            // stderr of a failing `firewall-cmd --add/--remove-rich-rule` ("" = it succeeds)
 	w        *ViciWriter
 }
@@ -1322,6 +1323,11 @@ func newViciLab(t *testing.T) *viciLab {
 				return "carrier_id\tactive\nXCOM42\tN\n", "", 0
 			}
 			return "", "unexpected sql: " + sql, 1
+		case cmd == "nft list chain inet firewalld filter_IN_public_allow":
+			if l.noChain {
+				return "", "Error: No such file or directory", 1
+			}
+			return "chain filter_IN_public_allow {\n}\n", "", 0
 		case cmd == "timeout 5 firewall-cmd --state":
 			if !l.fwUp {
 				return "", "", 124
@@ -1752,6 +1758,19 @@ func TestViciRuleEditReplacesStaleLine(t *testing.T) {
 	}
 }
 
+// A cleanly stopped firewalld has no nft table: nothing to open, and the step succeeds with a warning.
+func TestViciNTPInstallNoFirewall(t *testing.T) {
+	l := newViciLab(t)
+	l.fwUp, l.noChain = false, true
+	warn, err := ViciNTPInstall(context.Background(), l.w.v, l.w.sec, "42", "10.0.0.2")
+	if err != nil || warn != "el ViciDial no tiene firewall activo: no hace falta abrir el puerto de hora" {
+		t.Fatalf("%q %v", warn, err)
+	}
+	if len(l.scripts) != 1 {
+		t.Errorf("no nft rule may be tried: %d scripts", len(l.scripts))
+	}
+}
+
 func TestViciNTPInstallFirewalldDown(t *testing.T) {
 	l := newViciLab(t)
 	l.fwUp = false
@@ -1759,7 +1778,7 @@ func TestViciNTPInstallFirewalldDown(t *testing.T) {
 	if err != nil || warn != "firewalld no responde: se agregó una regla nft temporal; se pierde al reiniciar" {
 		t.Fatalf("%q %v", warn, err)
 	}
-	if got := strings.Join(l.cmds, "|"); got != "bash -s|timeout 5 firewall-cmd --state|bash -s" {
+	if got := strings.Join(l.cmds, "|"); got != "bash -s|timeout 5 firewall-cmd --state|nft list chain inet firewalld filter_IN_public_allow|bash -s" {
 		t.Errorf("commands: %s", got)
 	}
 	// a re-run never adds a second rule for the site and IP; a rule of the site toward another IP is replaced
