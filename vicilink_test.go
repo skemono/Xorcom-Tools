@@ -123,7 +123,7 @@ func TestMissingViciRights(t *testing.T) {
 		"leads 5":      func(r map[string]string) { r["modify_leads"] = "5" },
 		"leads 0":      func(r map[string]string) { r["modify_leads"] = "0" },
 		"functions":    func(r map[string]string) { r["api_allowed_functions"] = "add_list version" },
-		// a fresh ViciBox 13 gives 6666 these at 0; without modify_dial_prefix admin.php drops the prefix silently
+		// a fresh ViciBox 13 gives the web user these at 0; without modify_dial_prefix admin.php drops the prefix silently
 		"prefix 0":         func(r map[string]string) { r["modify_dial_prefix"] = "0" },
 		"campaigns":        func(r map[string]string) { r["modify_campaigns"] = "0" },
 		"delete campaigns": func(r map[string]string) { r["delete_campaigns"] = "0" },

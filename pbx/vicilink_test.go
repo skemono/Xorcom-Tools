@@ -1585,7 +1585,7 @@ func TestFwDirectScript(t *testing.T) {
 	if err := os.WriteFile(f, []byte(`<?xml version="1.0" encoding="utf-8"?>
 <direct>
   <rule priority="0" table="filter" ipv="ipv4" chain="INPUT_direct">-j ombu_white_list</rule>
-  <rule priority="0" table="filter" ipv="ipv4" chain="ombu_white_list">-s '172.16.1.166' -j ACCEPT</rule>
+  <rule priority="0" table="filter" ipv="ipv4" chain="ombu_white_list">-s '10.0.0.166' -j ACCEPT</rule>
   <rule ipv="ipv4" table="filter" chain="ombu_white_list" priority="0">-s '10.0.0.0/24' -j ACCEPT</rule>
   <rule priority="0" table="filter" ipv="ipv4" chain="ombu_white_list">-s 1.2.3.4 -j ACCEPT</rule>
   <rule priority="0" table="filter" ipv="ipv4" chain="ombu_white_list">-s 'pbx.example' -j ACCEPT</rule>
@@ -1598,7 +1598,7 @@ func TestFwDirectScript(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := strings.ReplaceAll(string(out), "\r", ""), "host\n172.16.1.166\n10.0.0.0/24\n1.2.3.4\npbx.example\n"; got != want {
+	if got, want := strings.ReplaceAll(string(out), "\r", ""), "host\n10.0.0.166\n10.0.0.0/24\n1.2.3.4\npbx.example\n"; got != want {
 		t.Errorf("got %q want %q", got, want)
 	}
 }
