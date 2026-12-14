@@ -74,7 +74,7 @@
   // Also once a link reads complete with nothing left to apply: an earlier Aplicar with a failure may have saved
   // trunk and ring group in the portal without the reload that puts them to work (lab, folio 15).
   const needsReload = $derived(
-    (!!result && !result.failed && !!result.steps?.some((s) => s.status === 'aplicado' && s.box === 'pbx')) ||
+    (!!result && !!result.steps?.some((s) => s.status === 'aplicado' && s.box === 'pbx')) ||
       (!result && !!preview && !preview.plan.remove && preview.new === 0 && preview.blocked === 0),
   )
 
