@@ -30,7 +30,7 @@ Users: the integrator team, the same people who use F-01 to F-03. Supervisors ke
 - Installing or upgrading ViciDial. A multi-server Vici cluster: one Vici server is assumed.
 - Campaign tuning beyond the toggles below (dial level, lead order, filters). That is done in the Vici web.
 - Carrier problems outside both boxes. Example: Claro does not return audio on calls to Tigo numbers (lab, 2026-12-09).
-- **NAT between a site and the Vici** (the user's decision). v1 assumes a routed path with no NAT, as in the lab: the peers carry no `nat=`/external-IP settings, and each box is whitelisted at the other's `voiceIP`. The read-back catches a NAT path anyway: each side's `sip show peer` must show the other at its `voiceIP`. If it does not, FALLÓ: "el Vici ve a la PBX desde <ip>: hay NAT de por medio, no soportado en esta versión".
+- **NAT between a site and the Vici** (the user's decision). v1 assumes a routed path with no NAT, as in the lab: the peers carry no `nat=`/external-IP settings, and each box is whitelisted at the other's `voiceIP`. The read-back catches a NAT path anyway: the Xorcom's `sip show peer` and the Vici's `pjsip show aor` must show the other box at its `voiceIP`. If it does not, FALLÓ: "el Vici ve a la PBX desde <ip>: hay NAT de por medio, no soportado en esta versión".
 
 **Anti-goals (a failure even if it works)**
 - F-04 changes a Vici or Xorcom object it did not create. Hand-made objects, like the lab's `XORCOM` carrier, trunk 31, ring group 8100, `RGTEST` and remote agent 9001, are read but never written.
@@ -42,9 +42,9 @@ Users: the integrator team, the same people who use F-01 to F-03. Supervisors ke
 
 | Item | Finding |
 |---|---|
-| Vici | ViciBox 12, Asterisk 18 chan_sip, DB schema 1724 (Vici (lab)). Admin web `/vicidial/admin.php` uses HTTP Basic auth. `non_agent_api.php` is available; 1 user has API access. |
+| Vici | ViciBox 13.1, Asterisk 18. F-04 is PJSIP-only (the user's ruling): PJSIP listens on udp 5060 and chan_sip on 5061, so F-04 never touches chan_sip on the Vici. DB schema 1724 (Vici (lab)). Admin web `/vicidial/admin.php` uses HTTP Basic auth. `non_agent_api.php` is available; 1 user has API access. |
 | Vici API functions (relevant) | `add_lead`, `update_lead`, `batch_update_lead`, `add_list`, `update_list`, `list_info`, `lead_status_search`, `hopper_list`, `update_campaign`, `campaigns_list`, `update_remote_agent`, `sounds_list`, `moh_list`, `add_dnc_phone`, `version`. **None creates a carrier, a campaign, a remote agent or a status.** |
-| Vici carrier | `vicidial_server_carriers`. `account_entry` is the SIP peer (IP-based, `insecure=port,invite`, no secret). `dialplan_entry` holds **both** patterns: `_9XXXXXXXX` (customer leg, to the Xorcom) and `_8888X.` (agent leg: `Dial(${XORCOM}/${EXTEN:4},30,tTo)`). Vici renders them into `extensions-vicidial.conf`, so no hand-made dialplan file is needed. |
+| Vici carrier | `vicidial_server_carriers`. `account_entry` is a `PJSIP_WIZ` wizard (IP-based, `remote_hosts=<PBX IP>`, no secret, no registration). `dialplan_entry` holds **both** patterns: `_9XXXXXXXX` (customer leg, to the Xorcom) and `_8888X.` (agent leg: `Dial(${XORCOM}/${EXTEN:4},30,tTo)`). Vici renders them into `extensions-vicidial.conf`, so no hand-made dialplan file is needed. |
 | Remote agent | `vicidial_remote_agents`: `user_start` 9001, 1 line, `conf_exten` 88888100, campaign RGTEST. User 9001 exists in `vicidial_users` (level 4). |
 | Vici behavior | 1) The lead becomes **XFER** as soon as it is handed to the remote agent, answered or not, so a customer nobody answered is never dialed again. 2) The dialer takes leads from `vicidial_hopper` (status READY, ordered by `priority desc, hopper_id`), not from the list. Changing a lead's status does not remove it from the hopper. 3) `NEW` is a system status the lead form cannot select. |
 | Vici firewall | firewalld with eth0 in zone `public` (apache, asterisk, rtp, ssh). It did not answer D-Bus (`firewall-cmd` timed out) after 13 h of uptime. NTP was opened by editing `zones/public.xml` plus a runtime `nft` rule. |
@@ -82,13 +82,13 @@ On the Xorcom side nothing new is decided: portal API for objects, SSH for files
 
 ### Recognizing what belongs to this PBX
 
-Everything F-04 creates carries the **site code** `S`, two digits from 10 to 99, unique per Vici. Ajustes proposes the next free code. Objects are recognized by content, never by a local record. F-04's carrier is the one whose description reads `Utilidades XORCOM F-04` and whose peer `host=` is this PBX's `voiceIP`; all other names follow from its `S`.
+Everything F-04 creates carries the **site code** `S`, two digits from 10 to 99, unique per Vici. Ajustes proposes the next free code. Objects are recognized by content, never by a local record. F-04's carrier is the one whose description reads `Utilidades XORCOM F-04` and whose `remote_hosts=` is this PBX's `voiceIP`; all other names follow from its `S`.
 
 | Object | Name |
 |---|---|
-| Vici carrier / SIP peer | `XCOM<S>` / `xorcom<S>` |
-| Customer leg pattern | `_9<S>X.` → `Dial(SIP/xorcom<S>/<xorcom prefix>${EXTEN:3},<ring>,tTo)` |
-| Agent leg pattern | `_8888<S>X.` → `Dial(SIP/xorcom<S>/${EXTEN:6},<ring>,tTo<options>)` |
+| Vici carrier / PJSIP endpoint | `XCOM<S>` (carrier, protocol `PJSIP_WIZ`, `remote_hosts=<PBX IP>`) / `xorcom<S>` |
+| Customer leg pattern | `_9<S>X.` → `Dial(PJSIP/<xorcom prefix>${EXTEN:3}@xorcom<S>,<ring>,tTo)` |
+| Agent leg pattern | `_8888<S>X.` → `Dial(PJSIP/${EXTEN:6}@xorcom<S>,<ring>,tTo<options>)` |
 | Campaign / list | campaign `XCOM<S>` (Vici allows 8 characters), list `<S>001`, campaign `dial_prefix` `9<S>` |
 | Remote agent | `user_start` `9<S>01`, `conf_exten` `8888<S><destination>` |
 | Xorcom trunk / peer | `ViciDIAL <vici name>` / `vicidial<S>` |
@@ -98,9 +98,9 @@ Everything F-04 creates carries the **site code** `S`, two digits from 10 to 99,
 - a taken list id, campaign id, user range or Xorcom number;
 - *(builder's call)* a foreign SIP peer that already links the same two addresses:
   - on the Xorcom, a trunk whose host is the Vici's `voiceIP` (the lab's trunk 31);
-  - on the Vici, a carrier peer whose host is the PBX's `voiceIP` (the lab's `XORCOM`).
+  - on the Vici, a carrier whose `remote_hosts` (or identify `match`) is the PBX's `voiceIP` (the lab's `XORCOM`).
 
-  chan_sip matches incoming calls by source IP, so with two peers on the same host the calls could land on the hand-made one and its class of service, and the `sip show peer` read-back would not notice. F-04 blocks rather than reusing it, because it never writes what it did not create.
+  chan_sip matches incoming calls by source IP, so with two peers on the same host the calls could land on the hand-made one and its class of service, and the read-back would not notice. F-04 blocks rather than reusing it, because it never writes what it did not create.
 
 The message names the foreign object and its owner. A site code whose list still exists on the Vici is never offered again, so leads left by an earlier Quitar can never come back attached to a new site.
 
@@ -133,7 +133,7 @@ Changing the PBX, the Vici, or any setting discards the preview.
 The order leaves nothing able to dial until the end, and the remote agent is created INACTIVE.
 
 1. **Vici, status `SINAG`** ("Sin agente", selectable N, recyclable). Only when "Si nadie contesta" is on.
-2. **Vici carrier `XCOM<S>`**: the peer (Xorcom IP, `insecure=port,invite`, `dtmfmode=rfc2833`, codecs as the Xorcom trunk) plus the dialplan entry from section 7.
+2. **Vici carrier `XCOM<S>`**: the `PJSIP_WIZ` account entry (`remote_hosts=<Xorcom IP>`, context `trunkinbound`, `ulaw`, `direct_media=no`, `dtmf_mode=rfc4733`, `qualify_frequency=60`) plus the dialplan entry from section 7.
 3. **Vici campaign `XCOM<S>`**:
    - RATIO, level 1 (one call per free line), `dial_prefix` `9<S>`, call time, dial timeout = ring time;
    - recording per toggle;
@@ -148,7 +148,7 @@ The order leaves nothing able to dial until the end, and the remote agent is cre
 11. **Xorcom NTP** (toggle): `/etc/chrony/conf.d/f04-vici.conf` with `server <vici ip> iburst prefer`, then restart chrony. If the clock steps backward by more than 10 s, run `sip reload`, but only with 0 active calls; otherwise stamp a warning and tell the user to run it.
 12. **Portal Apply** (two-step, as in F-02/F-03). Then the read-back:
     - Xorcom `sip show peer vicidial<S>` must be OK;
-    - Vici `sip show peer xorcom<S>` must be OK. Vici regenerates carrier config through its keepalive, so poll for up to 90 s.
+    - Vici `pjsip show aor xorcom<S>` must show a contact with status Avail. Vici regenerates carrier config through its keepalive, so poll for up to 90 s.
 
 ### Changing settings on a linked PBX (edit in place; the user's decision)
 
@@ -178,10 +178,10 @@ Generated by a pure function, with a reference-copy test. `«»` marks values fr
 
 ```
 exten => _9«S»X.,1,AGI(agi://127.0.0.1:4577/call_log)
- same => n,Dial(SIP/xorcom«S»/«prefix»${EXTEN:3},«ring»,tTo)
+ same => n,Dial(PJSIP/«prefix»${EXTEN:3}@xorcom«S»,«ring»,tTo)
  same => n,Hangup()
 exten => _8888«S»X.,1,AGI(agi://127.0.0.1:4577/call_log)
- same => n,Dial(SIP/xorcom«S»/${EXTEN:6},«ring»,tTo«b(${CONTEXT}^f04cid«S»^1) when the name toggle is on»)
+ same => n,Dial(PJSIP/${EXTEN:6}@xorcom«S»,«ring»,tTo«b(${CONTEXT}^f04cid«S»^1) when the name toggle is on»)
  same => n,GotoIf($["${DIALSTATUS}"="ANSWER"]?done)          ; only when "Si nadie contesta" is on
  same => n,Playback(«audio»)                                   ; only when an audio is chosen
  same => n,«mark the lead SINAG»                               ; mechanism settled in lab step (section 10)
